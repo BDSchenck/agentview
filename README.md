@@ -9,6 +9,8 @@
 **A live terminal readout for Claude Code agents and Git worktrees, and a manager that starts
 and closes agents in worktrees of their own.**
 
+**Runs on Windows, macOS and Linux.**
+
 <img src="docs/demo.svg" alt="Left: agentmanager's Claude Code session. Right: the agentview readout. agentmanager spawns four agents into new Git worktrees; they edit, test and commit; then it merges their work and closes them, leaving it alone again" width="100%">
 
 <sub>Two prompts: delegate four tasks, then merge and close. Left, agentmanager's Claude Code session (simulated from the demo's transcript); right, agentview. The sessions, their output and the question answered from the readout are scripted; the Git worktrees, commits and merges are real, read by the same code agentview uses for live sessions. ([still frame](docs/screenshot.svg))</sub>
@@ -57,6 +59,15 @@ uvx --from "git+https://github.com/BDSchenck/agentview.git@v0.1.0" agentview --d
 # or
 python -m pip install "git+https://github.com/BDSchenck/agentview.git@v0.1.0"
 ```
+
+| | Windows | macOS | Linux |
+|---|:---:|:---:|:---:|
+| Readout, `--watch`, `--demo`, `--json` | ✓ | ✓ | ✓ |
+| Keyboard and mouse selection | ✓ | ✓ | ✓ |
+| `spawn`, `close` and `manager` | ✓ | ✓ | ✓ |
+| `manager` opens the split pane for you | Windows Terminal | tmux | tmux |
+
+Every change is tested on all three, on Python 3.10 and 3.13.
 
 ## Usage
 

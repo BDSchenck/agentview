@@ -29,27 +29,61 @@ from agentview.keys import KeyReader
 """
 
 
+# Leads the session and outlives the program: macOS revokes a terminal when its leader ends,
+# and the mode has to be read after that. Reports the program's pid, then how it ended.
+LEADER = """
+import os, signal, sys
+report, control = int(sys.argv[1]), int(sys.argv[2])
+pid = os.fork()
+if pid == 0:
+    os.execv(sys.executable, [sys.executable, "-c", sys.argv[3]])
+for number in (signal.SIGINT, signal.SIGTTOU):
+    signal.signal(number, signal.SIG_IGN)
+os.write(report, f"{pid}\\n".encode())
+status = os.waitpid(pid, 0)[1]
+code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
+os.write(report, f"{code}\\n".encode())
+os.read(control, 1)
+"""
+# Set by the kernel itself, not by anyone changing the mode.
+TRANSIENT = getattr(termios, "PENDIN", 0x20000000 if sys.platform == "darwin" else 0)
+
+
 class Program:
-    """A Python program leading its own session on a fresh pseudo-terminal."""
+    """A Python program in a session of its own on a fresh pseudo-terminal."""
 
     def __init__(self, body: str) -> None:
         self.master, slave = pty.openpty()
-        self.slave = slave  # kept open, so the mode can be read after the program ends
-        self.before = termios.tcgetattr(slave)
+        self.slave = slave
+        self.before = self.mode
         self.output = b""
+        report, report_out = os.pipe()
+        control_in, self.control = os.pipe()
 
         def own_terminal() -> None:
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
-        self.process = subprocess.Popen(
-            [sys.executable, "-c", PROLOGUE + textwrap.dedent(body)],
+        self.leader = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                LEADER,
+                str(report_out),
+                str(control_in),
+                PROLOGUE + textwrap.dedent(body),
+            ],
             stdin=slave,
             stdout=slave,
             stderr=slave,
             preexec_fn=own_terminal,
+            pass_fds=(report_out, control_in),
             env={**os.environ, "PYTHONPATH": str(SRC)},
         )
+        os.close(report_out)
+        os.close(control_in)
+        self.report = os.fdopen(report, "rb")
+        self.pid = int(self.report.readline())
 
     def read(self, seconds: float = 0.05) -> None:
         if select.select([self.master], [], [], seconds)[0]:
@@ -65,16 +99,30 @@ class Program:
         self.until(lambda: text.encode() in self.output, f"never said {text!r}")
 
     @property
+    def mode(self) -> int:
+        return int(termios.tcgetattr(self.slave)[3]) & ~TRANSIENT
+
+    @property
     def cooked(self) -> bool:
-        return termios.tcgetattr(self.slave)[3] == self.before[3]
+        return self.mode == self.before
 
     def ended(self) -> int:
-        self.until(lambda: self.process.poll() is not None, "never ended")
-        return int(self.process.returncode)
+        self.until(
+            lambda: bool(select.select([self.report], [], [], 0)[0]), "the program never ended"
+        )
+        code = int(self.report.readline())
+        self.read()  # what it said last
+        return code
 
-    def stopped(self) -> bool:
-        pid, status = os.waitpid(self.process.pid, os.WUNTRACED | os.WNOHANG)
-        return pid != 0 and os.WIFSTOPPED(status)
+    def close(self) -> None:
+        try:
+            os.killpg(self.leader.pid, signal.SIGKILL)  # the program is in its group
+        except ProcessLookupError:
+            pass
+        self.leader.wait()
+        self.report.close()
+        for fd in (self.control, self.master, self.slave):
+            os.close(fd)
 
 
 @pytest.fixture
@@ -87,11 +135,7 @@ def run() -> Iterator[Callable[[str], Program]]:
 
     yield start
     for program in programs:
-        if program.process.poll() is None:
-            program.process.kill()
-            program.process.wait()
-        os.close(program.master)
-        os.close(program.slave)
+        program.close()
 
 
 POLLING = """
@@ -121,7 +165,7 @@ def test_keys_arrive_and_the_mode_is_restored_on_quit(run) -> None:
 def test_an_interrupt_restores_the_mode(run, number: signal.Signals) -> None:
     program = run(POLLING)
     program.says("ready True")
-    os.kill(program.process.pid, number)
+    os.kill(program.pid, number)
     assert program.ended() != 0 and program.cooked
 
 
@@ -215,7 +259,7 @@ def test_continue_signals_leave_a_childs_terminal_alone(run) -> None:
         )
     )
     program.says("lent")
-    child = termios.tcgetattr(program.slave)[3]
+    child = program.mode
     assert child & termios.ICANON and child & termios.ECHO and not child & termios.ISIG
     program.says("resumed True")
     assert program.ended() == 0 and program.cooked
@@ -233,10 +277,10 @@ def test_sigterm_to_the_parent_alone_waits_for_the_child(run) -> None:
             print("resumed", flush=True)
     """)
     program.says("child")
-    lent = termios.tcgetattr(program.slave)[3]
-    os.kill(program.process.pid, signal.SIGTERM)
+    lent = program.mode
+    os.kill(program.pid, signal.SIGTERM)
     program.says("left")  # it lived on, and nobody touched its terminal meanwhile
-    assert termios.tcgetattr(program.slave)[3] == lent
+    assert program.mode == lent
     assert b"\x1b[?1000h" not in program.output.partition(b"child")[2]
     assert program.ended() == 128 + signal.SIGTERM
     assert program.cooked and b"resumed" not in program.output
