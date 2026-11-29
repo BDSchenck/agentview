@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentview"
+version = "0.1.0"
+description = "A live terminal readout for Claude Code agents and Git worktrees."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["claude-code", "agents", "terminal", "git", "worktrees"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development",
+  "Topic :: System :: Monitoring",
+  "Typing :: Typed",
+]
+dependencies = ["rich>=13.9"]
+
+[project.optional-dependencies]
+dev = ["build>=1.2", "mypy>=1.13", "pytest>=8.3", "ruff>=0.9"]
+
+[project.urls]
+Homepage = "https://github.com/BDSchenck/agentview"
+Issues = "https://github.com/BDSchenck/agentview/issues"
+Changelog = "https://github.com/BDSchenck/agentview/blob/main/CHANGELOG.md"
+
+[project.scripts]
+agentview = "agentview.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentview"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/scripts",
+  "/docs",
+  "/README.md",
+  "/CONTRIBUTING.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+  "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+
+[tool.mypy]
+files = ["src"]
+python_version = "3.10"
+strict = true
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

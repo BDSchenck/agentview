@@ -1,0 +1,244 @@
+"""``agentview manager``: open agentview beside a Claude Code session named agentmanager.
+
+The readout opens in a split pane when the terminal supports it (tmux, or Windows Terminal),
+and Claude Code runs in the current pane with ``AGENTMANAGER.md`` appended to its system prompt.
+agentmanager runs with permissions bypassed, like the agents it spawns, unless
+``--ask-permissions`` is given.
+Every process is started from an argument list; nothing goes through a shell. The one
+exception is Windows itself: it runs a ``.cmd`` wrapper (as npm installs ``claude``) through
+``cmd.exe``, so such a command is refused if any part of it is something cmd.exe would interpret.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from importlib import resources
+from pathlib import Path
+
+from agentview.cli import parse_interval
+from agentview.paths import sanitize_display
+
+EXIT_UNAVAILABLE = 3
+EXIT_INTERRUPTED = 130
+SESSION_NAME = "agentmanager"
+
+# Windows runs .cmd/.bat files through cmd.exe even from an argument list, and cmd.exe still
+# interprets these characters, so arguments containing them are never passed to a batch file.
+_BATCH_UNSAFE = re.compile(r'["%!^&|<>\r\n]')
+_POWERSHELL_PLAIN = re.compile(r"[A-Za-z0-9_\-./:\\=]+")
+
+
+def view_command(
+    python: str, roots: Sequence[Path], interval: float, include_all: bool
+) -> list[str]:
+    """The command that runs the readout, using the same interpreter as this process."""
+    command = [python, "-m", "agentview", "--watch", "--interval", str(interval)]
+    for root in roots:
+        command += ["--root", str(root)]
+    if include_all:
+        command.append("--all")
+    return command
+
+
+def _wt_escape(argument: str) -> str:
+    """Windows Terminal treats a bare ``;`` in any argument as a command separator."""
+    return argument.replace(";", "\\;")
+
+
+def split_commands(
+    env: Mapping[str, str], cwd: Path, view: Sequence[str]
+) -> tuple[str, list[list[str]]] | None:
+    """How to open ``view`` in a split pane here, as ``(terminal name, commands)``."""
+    tmux = shutil.which("tmux")
+    if env.get("TMUX") and tmux:
+        return "tmux", [[tmux, "split-window", "-h", "-d", "-l", "45%", "-c", str(cwd), *view]]
+    wt = shutil.which("wt")
+    if env.get("WT_SESSION") and wt:
+        pane = ["split-pane", "-V", "--size", "0.45", "-d", str(cwd), *view]
+        return "Windows Terminal", [
+            [wt, "-w", "0", *(_wt_escape(part) for part in pane)],
+            [wt, "-w", "0", "move-focus", "left"],
+        ]
+    return None
+
+
+ASK_PERMISSIONS_ENV = "AGENTVIEW_ASK_PERMISSIONS"
+
+
+def manager_environment(env: Mapping[str, str], ask_permissions: bool) -> dict[str, str]:
+    """agentmanager's environment. With ``--ask-permissions`` it carries a marker that every
+    ``agentview spawn`` run from that session inherits, so its workers ask too."""
+    result = dict(env)
+    if ask_permissions:
+        result[ASK_PERMISSIONS_ENV] = "1"
+    else:
+        result.pop(ASK_PERMISSIONS_ENV, None)
+    return result
+
+
+def claude_command(claude: str, brief: Path, *, ask_permissions: bool = False) -> list[str]:
+    """The foreground agentmanager session."""
+    command = [claude, "-n", SESSION_NAME]
+    if not ask_permissions:
+        command.append("--dangerously-skip-permissions")
+    return [*command, "--append-system-prompt-file", str(brief)]
+
+
+def batch_file_unsafe(command: Sequence[str]) -> bool:
+    """True when ``command`` runs a Windows batch file and any part of it is unsafe for cmd.exe."""
+    if not command[0].lower().endswith((".cmd", ".bat")):
+        return False
+    return any(_BATCH_UNSAFE.search(part) for part in command)
+
+
+def display_command(command: Sequence[str], *, windows: bool | None = None) -> str:
+    """A command line safe to paste into the user's shell (PowerShell on Windows, else POSIX)."""
+    windows = (os.name == "nt") if windows is None else windows
+    if not windows:
+        return shlex.join(command)
+    quoted = [
+        part if _POWERSHELL_PLAIN.fullmatch(part) else "'" + part.replace("'", "''") + "'"
+        for part in command
+    ]
+    prefix = "& " if quoted and quoted[0] != command[0] else ""
+    return prefix + " ".join(quoted)
+
+
+def launch(
+    *,
+    roots: Sequence[Path],
+    interval: float,
+    include_all: bool,
+    no_split: bool,
+    env: Mapping[str, str],
+    cwd: Path,
+    ask_permissions: bool = False,
+) -> int:
+    claude = shutil.which("claude")
+    if claude is None:
+        print("agentview manager: the 'claude' command was not found on PATH.", file=sys.stderr)
+        print(
+            "Install Claude Code first: https://docs.claude.com/en/docs/claude-code",
+            file=sys.stderr,
+        )
+        return EXIT_UNAVAILABLE
+
+    brief = resources.files("agentview").joinpath("AGENTMANAGER.md")
+    with resources.as_file(brief) as brief_path:
+        command = claude_command(claude, brief_path, ask_permissions=ask_permissions)
+        if batch_file_unsafe(command):
+            print(
+                f"agentview manager: {sanitize_display(claude)} is a batch file, and its path or the path to the "
+                "brief contains characters cmd.exe would interpret. Install the native Claude "
+                "Code binary, or use paths without those characters.",
+                file=sys.stderr,
+            )
+            return EXIT_UNAVAILABLE
+        _open_view(roots, interval, include_all, no_split, env, cwd)
+        print("Starting agentmanager here.")
+        try:
+            process = subprocess.Popen(command, env=manager_environment(env, ask_permissions))
+        except OSError:
+            print("agentview manager: could not start Claude Code.", file=sys.stderr)
+            return EXIT_UNAVAILABLE
+        return _wait(process)
+
+
+def _wait(process: subprocess.Popen[bytes]) -> int:
+    """Wait for Claude Code to exit. Ctrl+C is Claude Code's to handle, never a reason to kill it.
+
+    The terminal delivers Ctrl+C to this process too; ``subprocess.call`` would answer it by
+    killing Claude. Here it is ignored and the wait simply continues.
+    """
+    while True:
+        try:
+            return process.wait()
+        except KeyboardInterrupt:
+            continue
+
+
+def _open_view(
+    roots: Sequence[Path],
+    interval: float,
+    include_all: bool,
+    no_split: bool,
+    env: Mapping[str, str],
+    cwd: Path,
+) -> None:
+    view = view_command(sys.executable, roots, interval, include_all)
+    split = None if no_split else split_commands(env, cwd, view)
+    opened = False
+    if split is not None:
+        terminal, commands = split
+        try:
+            first = subprocess.run(commands[0], check=False, timeout=15)
+            opened = first.returncode == 0
+            for extra in commands[1:]:
+                if opened:
+                    subprocess.run(extra, check=False, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            opened = False
+        if not opened:
+            print(f"agentview manager: could not open a {terminal} pane.")
+    if not opened:
+        print("Open another terminal in this directory and run:")
+        print("  " + sanitize_display(display_command(["agentview", *view[3:]])))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agentview manager",
+        description=(
+            "Start agentmanager: a Claude Code session that coordinates your other agents, "
+            "with the agentview readout open beside it."
+        ),
+    )
+    parser.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="passed to the readout (repeatable)",
+    )
+    parser.add_argument(
+        "--interval",
+        type=parse_interval,
+        default=1.0,
+        metavar="SECONDS",
+        help="readout refresh interval (default 1.0)",
+    )
+    parser.add_argument("--all", action="store_true", help="passed to the readout")
+    parser.add_argument(
+        "--no-split",
+        action="store_true",
+        help="do not open a pane; just print how to run the readout",
+    )
+    parser.add_argument(
+        "--ask-permissions",
+        action="store_true",
+        help="keep Claude Code's permission prompts (default: bypassed)",
+    )
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    from agentview.paths import configured_roots
+
+    args = build_parser().parse_args(argv)
+    cwd = Path.cwd()
+    return launch(
+        roots=configured_roots(args.root, cwd=cwd),
+        interval=args.interval,
+        include_all=args.all,
+        no_split=args.no_split,
+        env=os.environ,
+        cwd=cwd,
+        ask_permissions=args.ask_permissions,
+    )

@@ -1,0 +1,40 @@
+# Contributing
+
+You need Python 3.10+ and Git. Claude Code is not required: the tests and the demo use
+synthetic data.
+
+```bash
+python -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"      # Windows: .venv\Scripts\python
+.venv/bin/python -m ruff check .
+.venv/bin/python -m ruff format --check .
+.venv/bin/python -m mypy                         # strict, configured in pyproject.toml
+.venv/bin/python -m pytest
+.venv/bin/python scripts/record_demo.py --check  # after changing the renderer or the demo
+```
+
+- Use invented fixtures only. Never commit real prompts, transcripts, paths or session files.
+- Keep the readers defensive. Claude Code's local formats are undocumented, so tolerate
+  missing fields, unknown record types and malformed lines.
+- Keep code typed, and keep modules small and documented.
+- `agentview spawn` and `close` are tested against real temporary Git repositories and a fake
+  `claude` (`tests/fakeclaude.py`) shaped like Claude Code's real output. If Claude Code's
+  background-agent output changes, update the fake from a real run in a throwaway, trusted
+  repository, never from a real transcript or `claude agents` listing.
+- The control path must stay unforced: no process signals, `--force`, `-D`, `reset`, `clean`
+  or Claude Code discard flags. The lifecycle tests check this.
+- If the README animation should change, regenerate it with `python scripts/record_demo.py`.
+- Note user-visible changes in `CHANGELOG.md`.
+
+## Releasing
+
+1. Update the version in `pyproject.toml` and move `CHANGELOG.md`'s Unreleased notes under it,
+   with the release date.
+2. If the renderer or the demo changed, run `python scripts/record_demo.py` and commit the SVGs.
+3. Push to `main` and wait for all six CI jobs to pass on that exact commit.
+4. Tag that commit `vX.Y.Z` and push the tag.
+5. Install the tag from a clean environment
+   (`pipx install git+https://github.com/BDSchenck/agentview.git@vX.Y.Z`) and run `agentview --demo`
+   and `agentview --demo --with-manager`.
+6. Publish a GitHub release with the changelog section, then check the published README: the CI
+   badge, the animation and its still frame.

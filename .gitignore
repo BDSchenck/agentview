@@ -1,0 +1,21 @@
+.venv/
+.venv-*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.env
+.env.*
+.claude/
+# Local planning notes.
+PLAN*.md
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

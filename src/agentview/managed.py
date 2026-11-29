@@ -1,0 +1,238 @@
+"""Records of the agents ``agentview spawn`` started, so ``agentview close`` knows what it owns.
+
+One small JSON file per agent, under ``~/.agentview/managed/<claude-home digest>/``. A record
+holds identities and locations only: never the task, a transcript or anything from Claude
+Code's own files. It is evidence of ownership, not authority: close re-derives the expected
+branch and worktree and checks them against Git before touching anything.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from agentview.paths import is_file, normalize_path
+
+SCHEMA_VERSION = 1
+MAX_RECORD_BYTES = 16 * 1024
+LOCK_WAIT = 120.0  # how long a spawn or close waits for another one to finish
+LOCK_POLL = 0.25
+NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+JOB_ID = re.compile(r"[0-9a-f]{8}")
+RESERVED_NAMES = frozenset(
+    {"agentmanager", "con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+BRANCH_PREFIX = "agentview/"
+_FIELDS = ("session_id", "job_id", "name", "repo", "common_dir", "worktree", "branch", "base")
+
+
+class RecordError(Exception):
+    """A record could not be read, written or locked; the message is safe to show."""
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedAgent:
+    """An agent started by ``agentview spawn``. The ids are ``None`` until launch is confirmed."""
+
+    session_id: str | None
+    job_id: str | None
+    name: str
+    repo: Path  # the main checkout
+    common_dir: Path
+    worktree: Path
+    branch: str
+    base: str
+
+
+def valid_name(name: str) -> bool:
+    return bool(NAME.fullmatch(name)) and name not in RESERVED_NAMES
+
+
+def worker_branch(name: str) -> str:
+    return BRANCH_PREFIX + name
+
+
+def worker_path(repo: Path, name: str) -> Path:
+    """The worker's worktree: a sibling of the main checkout, ``<repo>-<name>``."""
+    return repo.parent / f"{repo.name}-{name}"
+
+
+def _digest(path: Path, length: int) -> str:
+    text = normalize_path(path).encode("utf-8", errors="surrogatepass")
+    return hashlib.sha256(text).hexdigest()[:length]
+
+
+def managed_directory(claude_home: Path, *, user_home: Path | None = None) -> Path:
+    """Where records for agents of this Claude home live (one namespace per Claude home)."""
+    base = (user_home or Path.home()) / ".agentview" / "managed"
+    return base / _digest(claude_home, 16)
+
+
+class ManagedStore:
+    """Reads and writes the records in one directory. Reading never creates anything."""
+
+    def __init__(self, directory: Path, *, lock_wait: float = LOCK_WAIT) -> None:
+        self.directory = directory
+        self.lock_wait = lock_wait
+
+    def path_for(self, common_dir: Path, name: str) -> Path:
+        return self.directory / f"{name}--{_digest(common_dir, 12)}.json"
+
+    def read_all(self) -> tuple[ManagedAgent, ...]:
+        try:
+            files = sorted(p for p in self.directory.glob("*.json") if is_file(p))
+        except OSError as exc:
+            raise RecordError(f"could not list agent records in {self.directory}") from exc
+        return tuple(self._read(path) for path in files)
+
+    def resolve(self, selector: str, *, common_dir: Path) -> ManagedAgent | None:
+        """The record for an exact name or full session id in this repository, if any."""
+        wanted = normalize_path(common_dir)
+        matches = [
+            r
+            for r in self.read_all()
+            if normalize_path(r.common_dir) == wanted
+            and (r.name == selector or (r.session_id is not None and r.session_id == selector))
+        ]
+        if len(matches) > 1:
+            raise RecordError(f"more than one agent record matches {selector!r}")
+        return matches[0] if matches else None
+
+    def save(self, record: ManagedAgent) -> None:
+        """Write atomically: a crash leaves the old record or the new one, never half of one."""
+        _check(record)
+        target = self.path_for(record.common_dir, record.name)
+        payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION}
+        for field in _FIELDS:
+            value = getattr(record, field)
+            payload[field] = value.as_posix() if isinstance(value, Path) else value
+        data = (json.dumps(payload, indent=2) + "\n").encode("ascii")
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            handle, temporary = tempfile.mkstemp(prefix=".record-", dir=self.directory)
+            try:
+                with os.fdopen(handle, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(temporary, target)
+            except BaseException:
+                Path(temporary).unlink(missing_ok=True)
+                raise
+        except OSError as exc:
+            raise RecordError(f"could not write the agent record {target}") from exc
+
+    def delete(self, record: ManagedAgent) -> None:
+        target = self.path_for(record.common_dir, record.name)
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            raise RecordError(f"could not delete the agent record {target}") from exc
+
+    @contextmanager
+    def lock(
+        self,
+        *,
+        wait: float | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> Iterator[None]:
+        """One lifecycle command at a time per Claude home. Commands started together (an
+        agent's parallel tool calls) queue: each waits up to ``wait`` seconds for its turn."""
+        path = self.directory / "lifecycle.lock"
+        deadline = monotonic() + (self.lock_wait if wait is None else wait)
+        while True:
+            try:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                break
+            except FileExistsError:
+                if monotonic() >= deadline:
+                    raise RecordError(
+                        f"another agentview spawn or close is running (lock: {path}). If none "
+                        "is, delete that file and retry."
+                    ) from None
+                sleep(LOCK_POLL)
+            except OSError as exc:
+                raise RecordError(f"could not create the lifecycle lock {path}") from exc
+        try:
+            os.write(handle, f"{os.getpid()}\n".encode("ascii"))
+            os.close(handle)
+            yield
+        finally:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _read(self, path: Path) -> ManagedAgent:
+        try:
+            if path.stat().st_size > MAX_RECORD_BYTES:
+                raise RecordError(f"the agent record {path} is too large")
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise RecordError(f"could not read the agent record {path}") from exc
+        if (
+            not isinstance(data, dict)
+            or data.get("schema_version") != SCHEMA_VERSION
+            or set(data) != {"schema_version", *_FIELDS}
+        ):
+            raise RecordError(f"the agent record {path} is not in a format agentview knows")
+        try:
+            record = ManagedAgent(
+                session_id=_optional(data["session_id"]),
+                job_id=_optional(data["job_id"]),
+                name=_text(data["name"]),
+                repo=Path(_text(data["repo"])),
+                common_dir=Path(_text(data["common_dir"])),
+                worktree=Path(_text(data["worktree"])),
+                branch=_text(data["branch"]),
+                base=_text(data["base"]),
+            )
+            _check(record)
+        except (TypeError, ValueError) as exc:
+            raise RecordError(f"the agent record {path} is invalid") from exc
+        if path.name != self.path_for(record.common_dir, record.name).name:
+            raise RecordError(f"the agent record {path} does not match its file name")
+        return record
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ValueError("expected a non-empty string")
+    return value
+
+
+def _optional(value: Any) -> str | None:
+    return None if value is None else _text(value)
+
+
+def _check(record: ManagedAgent) -> None:
+    """The invariants every record satisfies; a record that breaks one is never trusted."""
+    if not valid_name(record.name):
+        raise ValueError("invalid agent name")
+    if record.branch != worker_branch(record.name):
+        raise ValueError("branch does not match the name")
+    if not (record.repo.is_absolute() and record.common_dir.is_absolute()):
+        raise ValueError("paths must be absolute")
+    if normalize_path(record.worktree) != normalize_path(worker_path(record.repo, record.name)):
+        raise ValueError("worktree does not match the name")
+    if (record.session_id is None) != (record.job_id is None):
+        raise ValueError("session and job ids are set together")
+    if record.session_id is not None and record.job_id is not None:
+        if not SESSION_ID.fullmatch(record.session_id) or not JOB_ID.fullmatch(record.job_id):
+            raise ValueError("malformed session or job id")
+        if record.session_id[:8] != record.job_id:
+            raise ValueError("job id must prefix the session id")

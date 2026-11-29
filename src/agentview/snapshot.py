@@ -1,0 +1,450 @@
+"""Join the readers' output into one :class:`~agentview.model.Snapshot`.
+
+This is where sessions become agents: each is matched to the worktree it is working in, its
+tool calls are placed relative to their worktree, and worktrees learn which agents occupy them.
+"""
+
+from __future__ import annotations
+
+import ntpath
+import os
+import posixpath
+import time
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timezone, tzinfo
+from pathlib import Path
+
+from agentview.colors import agent_color, repo_color
+from agentview.model import (
+    SCHEMA_VERSION,
+    Activity,
+    Agent,
+    AgentColor,
+    AgentStatus,
+    Repo,
+    SessionRecord,
+    Snapshot,
+    Subagent,
+    Today,
+    ToolCall,
+    TranscriptSummary,
+    Worktree,
+)
+from agentview.paths import is_within, normalize_path, sanitize_display
+from agentview.sources.git import GitReader, RepoState
+from agentview.sources.sessions import SessionReader
+from agentview.sources.transcripts import TranscriptReader
+from agentview.sources.usage import UsageLedger
+
+MAX_ACTIVITY = 100
+_STATUS_ORDER = {"waiting": 0, "busy": 1, "idle": 2, "unknown": 3, "dead": 4}
+# Interactive sessions and Claude Code background agents (``claude --bg``) are agents; other
+# kinds (SDK jobs and the like) are only shown with --all.
+VISIBLE_KINDS = ("interactive", "bg")
+TODAY_SCAN_SECONDS = 10.0  # how often TODAY looks for transcripts of sessions that have ended
+MANAGER_NAME = "agentmanager"  # pinned first; presentation only, never authority
+
+
+@dataclass(frozen=True)
+class _Place:
+    repo_id: str
+    worktree_id: str
+    path: Path
+    label: str
+
+
+def session_status(record: SessionRecord) -> AgentStatus:
+    if record.liveness == "dead":
+        return "dead"
+    raw = (record.raw_status or "").lower()
+    if raw in ("busy", "shell"):
+        return "busy"
+    if raw in ("idle", "waiting"):
+        return raw  # type: ignore[return-value]
+    return "unknown"
+
+
+def _status_text(status: AgentStatus, doing: str | None) -> str:
+    return {
+        "waiting": "needs you",
+        "idle": "idle",
+        "busy": doing or "working",
+        "unknown": "status unknown",
+        "dead": "not running",
+    }[status]
+
+
+class SnapshotBuilder:
+    """Owns the readers (and their caches) and builds a snapshot on demand."""
+
+    def __init__(
+        self,
+        *,
+        claude_home: Path,
+        roots: Sequence[Path] = (),
+        include_all: bool = False,
+        local_tz: tzinfo | None = None,
+        git: GitReader | None = None,
+    ) -> None:
+        self.roots = tuple(roots)
+        self.include_all = include_all
+        self.local_tz = local_tz
+        self.sessions = SessionReader(claude_home)
+        self.transcripts = TranscriptReader(claude_home)
+        self.git = git or GitReader()
+        self.usage = UsageLedger(local_tz=local_tz)
+        self._topology: frozenset[tuple[str, str]] | None = None
+        self._today_scan: tuple[float, date, dict[Path, str]] | None = None
+        # Sessions seen live today: id -> transcript (None until one is found).
+        self._seen_today: tuple[date | None, dict[str, Path | None]] = (None, {})
+
+    def build(
+        self,
+        now: datetime,
+        *,
+        demo: bool = False,
+        refresh_all: bool = False,
+    ) -> Snapshot:
+        """A snapshot at ``now``."""
+        records, notices = self.sessions.read()
+        notes: list[str] = list(notices)
+        visible = [
+            r
+            for r in records
+            if self.include_all or (r.kind in VISIBLE_KINDS and r.liveness != "dead")
+        ]
+        unknown = sum(1 for r in visible if r.liveness == "unknown")
+        if unknown:
+            notes.append(f"could not check whether {unknown} session(s) are still running")
+
+        summaries: dict[str, TranscriptSummary] = {}
+        # Every subagent written to recently, as (subagent, summary, running). Running ones are
+        # listed under their agent; finished ones still contribute their tool calls to ACTIVITY.
+        recent: dict[str, list[tuple[Subagent, TranscriptSummary, bool]]] = {}
+        for record in visible:
+            path = self.transcripts.locate(record)
+            summaries[record.session_id] = self.transcripts.summarize(path)
+            alive = record.liveness != "dead"
+            recent[record.session_id] = (
+                self.transcripts.recent_subagents(record, path, now) if alive else []
+            )
+        subagents = {
+            sid: [(sub, summary) for sub, summary, running in subs if running]
+            for sid, subs in recent.items()
+        }
+
+        def effective_cwd(record: SessionRecord) -> Path:
+            return summaries[record.session_id].latest_cwd or record.cwd
+
+        cwds = [effective_cwd(r) for r in visible]
+        cwds += [s.cwd for subs in subagents.values() for s, _ in subs if s.cwd]
+        # When agents arrive, leave or move, worktrees have usually been added or removed with
+        # them: rediscover now instead of waiting out the discovery cache.
+        topology = frozenset((r.session_id, normalize_path(effective_cwd(r))) for r in visible)
+        if self._topology is not None and topology != self._topology:
+            self.git.forget_discovery()
+        self._topology = topology
+        repo_states, git_notes = self.git.collect(cwds, self.roots, refresh_all=refresh_all)
+        notes.extend(git_notes)
+
+        repos, places = _label_repos(repo_states)
+
+        def place_of(path: Path | None) -> _Place | None:
+            if path is None:
+                return None
+            best: _Place | None = None
+            for place in places:
+                if is_within(path, place.path) and (
+                    best is None or len(normalize_path(place.path)) > len(normalize_path(best.path))
+                ):
+                    best = place
+            return best
+
+        names = _agent_names(visible, summaries)
+        agents: list[Agent] = []
+        activity: list[Activity] = []
+        for record in visible:
+            summary = summaries[record.session_id]
+            status = session_status(record)
+            cwd = effective_cwd(record)
+            place = place_of(cwd)
+            color = agent_color(record.session_id)
+            name = names[record.session_id]
+            subs = tuple(
+                replace(sub, worktree_id=(p.worktree_id if (p := place_of(sub.cwd)) else None))
+                for sub, _ in subagents[record.session_id]
+            )
+            agents.append(
+                Agent(
+                    id=record.session_id,
+                    job_id=record.job_id,
+                    pid=record.pid,
+                    name=name,
+                    color=color,
+                    kind=record.kind,
+                    liveness=record.liveness,
+                    status=status,
+                    status_text=_status_text(status, summary.doing),
+                    status_since=record.status_updated_at or record.updated_at,
+                    waiting_for=(
+                        sanitize_display(record.waiting_for, limit=200)
+                        if record.waiting_for
+                        else None
+                    ),
+                    cwd=cwd,
+                    repo_id=place.repo_id if place else None,
+                    worktree_id=place.worktree_id if place else None,
+                    latest_prompt=summary.latest_prompt,
+                    latest_prompt_at=summary.latest_prompt_at,
+                    last_activity_at=summary.latest_at,
+                    started_at=record.started_at,
+                    subagents=subs,
+                    context_tokens=summary.context_tokens,
+                )
+            )
+            producers = [(None, name, summary)] + [
+                (sub.id, f"{name}/{sub.name}", sub_summary)
+                for sub, sub_summary, _running in recent[record.session_id]
+            ]
+            for sub_id, label, source in producers:
+                for call in source.tools:
+                    activity.append(
+                        _activity(record.session_id, sub_id, label, color, call, place_of)
+                    )
+
+        managers = {r.session_id for r in visible if r.name == MANAGER_NAME}
+        agents.sort(
+            key=lambda a: (a.id not in managers, _STATUS_ORDER[a.status], a.name.casefold(), a.id)
+        )
+        activity.sort(key=lambda a: a.id)
+        activity.sort(
+            key=lambda a: a.timestamp or datetime.min.replace(tzinfo=timezone.utc), reverse=True
+        )
+
+        repos = _attach_agents(repos, agents)
+        today = self._today(records, summaries, now)
+        return Snapshot(
+            schema_version=SCHEMA_VERSION,
+            generated_at=now,
+            demo=demo,
+            agents=tuple(agents),
+            activity=tuple(activity[:MAX_ACTIVITY]),
+            repos=repos,
+            today=today,
+            notices=tuple(dict.fromkeys(notes)),
+        )
+
+    def _today(
+        self,
+        records: Sequence[SessionRecord],
+        summaries: dict[str, TranscriptSummary],
+        now: datetime,
+    ) -> Today:
+        """Totals for the local day. A session counts when it is live, was seen live earlier
+        in this run, or has activity dated today (an assistant record) in its transcript or a
+        subagent's, of any kind; ended sessions keep counting."""
+        live = [r for r in records if r.liveness != "dead"]
+        local_date = now.astimezone(self.local_tz).date()
+        day, seen = self._seen_today
+        if day != local_date:
+            seen = {}
+            self._seen_today = (local_date, seen)
+        files = dict(self._transcripts_today(local_date))  # transcript -> its session
+        for record in live:  # remembered by id: counted even without a transcript
+            summary = summaries.get(record.session_id)
+            path = summary.path if summary else None
+            seen[record.session_id] = path or seen.get(record.session_id)
+        for session_id, parent in seen.items():  # fresher than the scan, which is cached
+            if parent is None:
+                continue
+            files[parent] = session_id
+            for child in self.transcripts.subagent_files(parent, session_id):
+                if self._modified_on(child, local_date):
+                    files[child] = session_id
+        totals = self.usage.update(files, now)
+        active = {files[path] for path in self.usage.active_paths()}
+        agents = len(set(seen) | active)
+        return Today(local_date, agents, totals.tool_calls, totals.tokens_in, totals.tokens_out)
+
+    def _modified_on(self, path: Path, day: date) -> bool:
+        try:
+            modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            return modified.astimezone(self.local_tz).date() == day
+        except (OSError, OverflowError, ValueError):
+            return False
+
+    def _transcripts_today(self, day: date) -> dict[Path, str]:
+        """Every transcript and subagent transcript written to today, with its session's id.
+        Links are not followed. Rescanned at most every ``TODAY_SCAN_SECONDS``."""
+        clock = time.monotonic()
+        if self._today_scan is not None:
+            scanned_at, scanned_day, found = self._today_scan
+            if scanned_day == day and clock - scanned_at < TODAY_SCAN_SECONDS:
+                return found
+        found = {}
+        for folder in _entries(self.transcripts.projects):
+            for entry in _entries(Path(folder.path)):
+                try:
+                    path = Path(entry.path)
+                    if entry.is_file(follow_symlinks=False):
+                        if path.suffix == ".jsonl" and self._modified_on(path, day):
+                            found[path] = path.stem
+                    elif entry.is_dir(follow_symlinks=False):  # <session>/subagents/*.jsonl
+                        for child in self.transcripts.subagent_files(path, entry.name):
+                            if self._modified_on(child, day):
+                                found[child] = entry.name
+                except OSError:
+                    continue  # one unreadable entry never hides the rest
+        self._today_scan = (clock, day, found)
+        return found
+
+
+def _entries(directory: Path) -> list[os.DirEntry[str]]:
+    """A folder's entries; [] if it cannot be read."""
+    try:
+        with os.scandir(directory) as scan:
+            return list(scan)
+    except OSError:
+        return []
+
+
+def _agent_names(
+    records: list[SessionRecord], summaries: dict[str, TranscriptSummary]
+) -> dict[str, str]:
+    base: dict[str, str] = {}
+    for record in records:
+        raw = record.name or summaries[record.session_id].title or f"agent-{record.session_id[:8]}"
+        base[record.session_id] = (
+            sanitize_display(raw, limit=120) or f"agent-{record.session_id[:8]}"
+        )
+    counts = Counter(base.values())
+    return {sid: (f"{name}-{sid[-6:]}" if counts[name] > 1 else name) for sid, name in base.items()}
+
+
+def _label_repos(states: tuple[RepoState, ...]) -> tuple[tuple[Repo, ...], list[_Place]]:
+    """Give every repository a unique label and colour, and every worktree a label."""
+    ordered = sorted(states, key=lambda s: (s.path.name.casefold(), s.id))
+    counts = Counter(s.path.name.casefold() for s in ordered)
+    repos: list[Repo] = []
+    places: list[_Place] = []
+    for index, state in enumerate(ordered):
+        label = state.path.name or str(state.path)
+        if label.endswith(".git") and len(label) > 4:
+            label = label[:-4]
+        if counts[state.path.name.casefold()] > 1:
+            label = f"{state.path.parent.name}/{label}"
+        worktrees: list[Worktree] = []
+        seen: Counter[str] = Counter()
+        for wt in sorted(
+            state.worktrees, key=lambda w: (not w.is_main, normalize_path(w.entry.path))
+        ):
+            entry, facts = wt.entry, wt.facts
+            wt_label = label if wt.is_main else (entry.path.name or str(entry.path))
+            seen[wt_label] += 1
+            if seen[wt_label] > 1:
+                wt_label = f"{wt_label}-{seen[wt_label]}"
+            wt_id = normalize_path(entry.path)
+            # A measurement's HEAD and branch are fresher than the cached worktree listing.
+            measured = facts.identity
+            worktrees.append(
+                Worktree(
+                    id=wt_id,
+                    repo_id=state.id,
+                    path=entry.path,
+                    label=wt_label,
+                    branch=facts.branch if measured else entry.branch,
+                    head_sha=facts.head if measured else entry.head,
+                    is_main=wt.is_main,
+                    is_bare=entry.is_bare,
+                    is_detached=facts.detached if measured else entry.is_detached,
+                    is_prunable=entry.is_prunable,
+                    ahead=facts.ahead,
+                    behind=facts.behind,
+                    added=facts.added,
+                    deleted=facts.deleted,
+                    changed=facts.changed,
+                    untracked=facts.untracked,
+                    last_commit_at=facts.last_commit_at,
+                    agent_ids=(),
+                    shared=False,
+                    stale=wt.stale,
+                )
+            )
+            if not entry.is_bare:
+                places.append(_Place(state.id, wt_id, entry.path, wt_label))
+        repos.append(
+            Repo(state.id, state.path, label, repo_color(index), state.trunk, tuple(worktrees))
+        )
+    return tuple(repos), places
+
+
+def _attach_agents(repos: tuple[Repo, ...], agents: list[Agent]) -> tuple[Repo, ...]:
+    """Record which agents sit in each worktree, and flag worktrees shared by active agents."""
+    result: list[Repo] = []
+    for repo in repos:
+        worktrees = []
+        for wt in repo.worktrees:
+            occupants = [a for a in agents if a.worktree_id == wt.id and a.status != "dead"]
+            active = sum(1 for a in occupants if a.status in ("busy", "waiting"))
+            worktrees.append(
+                replace(wt, agent_ids=tuple(a.id for a in occupants), shared=active >= 2)
+            )
+        result.append(replace(repo, worktrees=tuple(worktrees)))
+    return tuple(result)
+
+
+def _activity(
+    session_id: str,
+    sub_id: str | None,
+    label: str,
+    color: AgentColor,
+    call: ToolCall,
+    place_of: Callable[[Path | None], _Place | None],
+) -> Activity:
+    place = None
+    relative = None
+    if call.target_kind == "file":
+        target_path = Path(call.target)
+        if not target_path.is_absolute() and call.cwd is not None:
+            target_path = call.cwd / target_path
+        place = place_of(target_path)
+        if place is not None:
+            relative = _relative(target_path, place.path)
+    if place is None:
+        place = place_of(call.cwd)
+    return Activity(
+        id=f"{session_id}/{sub_id.split('/')[-1] if sub_id else 'main'}/{call.id}",
+        session_id=session_id,
+        subagent_id=sub_id,
+        timestamp=call.timestamp,
+        agent_name=label,
+        agent_color=color,
+        tool=call.tool,
+        target=call.target,
+        target_kind=call.target_kind,
+        repo_id=place.repo_id if place else None,
+        worktree_id=place.worktree_id if place else None,
+        relative_target=relative,
+    )
+
+
+def _relative(path: Path, base: Path) -> str | None:
+    windows = os.name == "nt"
+    relpath = ntpath.relpath if windows else posixpath.relpath
+    target, root = normalize_path(path), normalize_path(base)
+    try:
+        rel = relpath(target, root)
+    except ValueError:
+        return None
+    if windows:
+        rel = rel.replace("\\", "/")  # on POSIX a backslash is part of a file name
+    if rel == ".." or rel.startswith("../"):
+        return None
+    if windows:
+        # normalize_path case-folds on Windows; recover the original spelling of the tail.
+        original = str(path).replace("\\", "/")
+        if len(original) >= len(rel) and original[-len(rel) :].casefold() == rel:
+            rel = original[-len(rel) :]
+    return rel
