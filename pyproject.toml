@@ -9,6 +9,7 @@ description = "A live terminal readout for Claude Code agents and Git worktrees.
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+authors = [{ name = "Bryson Schenck" }]
 license-files = ["LICENSE"]
 keywords = ["claude-code", "agents", "terminal", "git", "worktrees"]
 classifiers = [

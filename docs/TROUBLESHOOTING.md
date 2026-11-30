@@ -1,0 +1,27 @@
+# Troubleshooting
+
+- **"no agents running"**: agentview shows live interactive sessions and background agents
+  from `~/.claude/sessions` (or `$CLAUDE_CONFIG_DIR/sessions`). Run `agentview --all` to
+  include other kinds and ended sessions, and `agentview --json` to see exactly what was read.
+- **A repository is missing**: only repositories that an agent is working in are shown, unless
+  you add `--root DIR` (or `AGENTVIEW_ROOTS`).
+- **Worktree numbers show `?`**: Git could not measure that worktree within its 2-second
+  timeout, or `git` is not on `PATH` (a notice line says so).
+- **`agentview manager` refuses to start Claude on Windows**: an npm-installed `claude.cmd` is
+  a batch file, which Windows runs through `cmd.exe`, so agentview refuses to run it when its
+  path or the brief's path contains `%`, `&`, `^`, `!`, `|`, `<`, `>` or quotes. Install the
+  native Claude Code binary, or use plainer paths. The same applies to `agentview spawn`, whose
+  task is passed as an argument.
+- **spawn says Claude Code does not trust the repository**: run `claude` once in the folder it
+  names, accept the trust prompt, and run the same spawn again. The new worktree and branch
+  are removed first; if anything changed them in the meantime they are kept, and the message
+  says how to remove them.
+- **spawn says the launch is unconfirmed**: the worktree and its record were kept. Check
+  `claude agents` and the readout before trying again, so you don't start a second copy.
+  `agentview close <name> --repo . --merged-into <base>` cleans up an unused worktree.
+- **close refuses**: it says why, normally before stopping anything (if the worktree changed
+  during shutdown, the agent is stopped but the worktree is kept, and `completed` says so).
+  Wait for a busy agent, answer one that needs you (`claude attach <id>`), commit or remove
+  stray files, or merge the work first.
+- **"another agentview spawn or close is running"**: they run one at a time, and each waits up
+  to two minutes for its turn. If none is running, delete the lock file the message names.

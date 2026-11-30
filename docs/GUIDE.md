@@ -1,0 +1,113 @@
+# Guide
+
+## Opening an agent
+
+In `--watch`, ↑/↓ (or j/k) highlights an agent, and Enter or a click on its row runs
+`claude attach <job id>` in that same pane, so you can answer a question or approve a prompt.
+The readout resumes when that command exits; how you leave an attached session is up to
+Claude Code (in v2.1.332, Ctrl+Z leaves it running and brings the readout back). Only background agents can be opened like this; an interactive session is already
+in a terminal of its own. Clicks need a terminal that reports them (Windows Terminal, iTerm2,
+most Linux terminals, tmux).
+
+## Choosing what is shown
+
+`--root` can be repeated, or set once with `AGENTVIEW_ROOTS` (`os.pathsep`-separated).
+agentview finds Claude Code's files through `CLAUDE_CONFIG_DIR`, defaulting to `~/.claude`.
+
+## What close checks
+
+Close stops the agent (`claude stop`), removes it from Claude Code's list (`claude rm`),
+removes its worktree and deletes its branch. It checks everything before stopping
+anything, and refuses if the agent is busy or waiting on you (by Claude Code's account or
+agentview's), has unfinished subagents, shares its worktree with another session (or
+agentview cannot read enough to rule that out), or if the worktree has uncommitted, untracked or hidden changes, ignored files other than caches like
+`__pycache__`, or work that is not merged. If something changes after the agent is stopped,
+close keeps the worktree and branch and reports exactly which steps were done. Nothing is
+forced, and agentview never signals an agent's process itself.
+
+agentmanager asks before merging or closing anything unless your request already says to, as
+"merge all four into main and close the agents" does. Both commands also take `--json` and
+print one JSON object, which is how agentmanager reads their results.
+
+## Permissions
+
+**Permissions are bypassed by default.** agentmanager and the agents it spawns run with
+`--dangerously-skip-permissions`, so they act without asking. Each worker's worktree keeps its
+changes apart from everyone else's, but it is not a sandbox: an agent can run any command you
+could. Pass `--ask-permissions` to `agentview manager` to keep Claude Code's prompts for
+agentmanager and every agent it spawns, or to a single `agentview spawn`. Agents then show
+`needs you` until you open them and approve. Claude Code may ask
+you to accept bypass mode once interactively, and refuses it when running as root on Linux.
+
+## Setup
+
+**One-time setup per repository:** Claude Code only starts background agents in folders it
+trusts. Run `claude` once in the repository and accept the trust prompt; worktrees created
+beside it are then trusted too. Spawn needs a Claude Code with background agents
+(`claude --bg`; tested with v2.1.332) and the `claude` command on `PATH`.
+
+In other terminals, `agentview manager` prints the command to run the readout in a second
+window.
+
+## What it reads
+
+agentview reads three local sources and joins them into one snapshot per frame:
+
+| Source | What it gives |
+|---|---|
+| `~/.claude/sessions/*.json` | One file per running session: its status (`busy`, `idle`, `waiting`), name, folder and kind (`interactive`, or `bg` for a background agent). Every entry gets a PID liveness check, since crashed sessions can leave files behind. |
+| `~/.claude/projects/<folder>/<session>.jsonl` | Transcripts. Only a bounded tail is read (256 KB, widening to 4 MB if needed) to find the latest prompt, the current activity, recent tool calls and subagents. TODAY totals read forward incrementally instead. |
+| `git worktree list`, `git status`, `git rev-list`, `git diff --shortstat` | Repository and worktree state, read-only, cached, and bounded per refresh in watch mode. |
+
+Each agent is placed in the worktree that contains its current working directory. File paths
+in tool calls are placed the same way. The renderer and `--json` both read the same immutable
+snapshot. See [ARCHITECTURE.md](ARCHITECTURE.md) for the details and the JSON schema.
+
+## The demo
+
+The readout in the demo isn't faked. The demo writes a synthetic Claude Code home and real
+Git repositories into a temporary folder and plays a 26-second script against them: worktrees
+are really added, edited, committed, merged and removed, and the normal readers do the rest.
+What the sessions say is scripted: the commands shown are never run, and their output (test
+results, spawn and close JSON) is prepared text, except the list of commits before the merge,
+which is really read from the demo's repositories. The toy projects' final state is
+real, though, and the test suite checks that their tests pass and the quick start works. The
+left pane is drawn from agentmanager's transcript in Claude Code's style; it is not Claude
+Code. The README animation is recorded the same way by
+[`scripts/record_demo.py`](../scripts/record_demo.py), using nothing but Rich's SVG export and
+some CSS.
+
+## Privacy
+
+Collecting a snapshot only reads: local Claude Code files, and local Git queries with
+`--no-optional-locks`, so it never takes Git's index lock from a working agent. It doesn't
+upload anything, install hooks or change any settings, and it strips escape sequences from
+everything it prints. `agentview spawn` and `close` change things on purpose: they create and remove worktrees and branches named `agentview/<name>`, start and
+stop agents through Claude Code's own commands, and keep a small record per agent (names, ids
+and paths, never the task) under `~/.agentview/`. Git
+itself still honours your repository configuration, as it does for `git status` (Git LFS
+filters, for example), and that includes repositories agentview finds through an agent's
+working directory, not only the ones you name with `--root`. Prompts, paths and commands can
+appear on screen and in `--json`, so use the rendered `--demo` readout for public screenshots
+(`--demo --json` still contains its temporary folder's path and the demo's process id).
+`--demo` only writes inside its own temporary folder and removes it on exit; `agentview
+manager`, and any session you open from the readout, are Claude Code doing whatever you ask.
+
+## Limitations
+
+- Claude Code's local file formats are undocumented and can change. agentview reads them
+  defensively and was developed against Claude Code v2.1.
+- It shows sessions on this machine only, not other hosts or WSL distributions.
+- Working phrases and subagent state are inferred from transcripts.
+- Agent colours are stable per session but may not match the colour chosen with `/color`,
+  because Claude Code doesn't record that choice anywhere agentview can read.
+- The shared-worktree warning means two active agents are in one worktree, not that they
+  touched the same file.
+- The branch graph is a schematic. The exact ahead/behind numbers are printed beside it.
+- spawn and close manage only agents that spawn started, in the repository you name; they
+  never adopt other sessions. Merging is left to ordinary Git. Close refuses rather than
+  forcing anything, so cleaning up abandoned work is a manual job.
+- Background agents need Claude Code with `claude --bg`. Agent-team teammates appear as
+  subagents of their lead (tested in in-process mode; split-pane teammates are untested).
+- In a partial clone, Git older than 2.46 may fetch missing objects while agentview measures a
+  worktree (newer Git honours the `GIT_NO_LAZY_FETCH` setting agentview passes).
