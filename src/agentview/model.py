@@ -17,6 +17,7 @@ SCHEMA_VERSION = 1
 AgentColor = Literal["red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan"]
 Liveness = Literal["alive", "dead", "unknown"]
 AgentStatus = Literal["busy", "idle", "waiting", "unknown", "dead"]
+Provider = Literal["claude", "codex"]  # whose agent it is: Claude Code or the OpenAI Codex CLI
 # Claude Code's own state for a background job. "done" only says that its last turn ended.
 JobState = Literal["working", "blocked", "done", "failed", "stopped"]
 # Where a background agent stands: its job state read together with its worktree's Git facts.
@@ -62,6 +63,7 @@ class SessionRecord:
     version: str | None
     liveness: Liveness
     job_id: str | None = None  # Claude Code background jobs (kind "bg") carry a short job id
+    provider: Provider = "claude"
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +116,7 @@ class Subagent:
 
 @dataclass(frozen=True, slots=True)
 class Agent:
-    """A Claude Code session, joined with its transcript and its worktree."""
+    """A Claude Code or Codex session, joined with its transcript and its worktree."""
 
     id: str
     pid: int | None  # None for a background agent whose process has ended
@@ -135,6 +137,7 @@ class Agent:
     started_at: datetime | None
     subagents: tuple[Subagent, ...]
     context_tokens: int | None = None  # how full its context window is, from the latest call
+    provider: Provider = "claude"
     job_id: str | None = None  # a background job's id, as Claude Code gives it
     # Background agents only; None means unknown.
     job_state: JobState | None = None

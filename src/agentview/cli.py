@@ -23,9 +23,10 @@ from rich.text import Text
 
 from agentview import __version__
 from agentview.model import Agent, Snapshot, snapshot_to_dict
-from agentview.paths import claude_home, configured_roots, sanitize_display
+from agentview.paths import claude_home, codex_home, configured_roots, sanitize_display
 from agentview.render import render_layout, render_snapshot
 from agentview.snapshot import SnapshotBuilder
+from agentview.sources.codex import CodexReader
 from agentview.sources.jobs import JobReader
 
 if TYPE_CHECKING:
@@ -476,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
         roots=configured_roots(args.root, cwd=Path.cwd()),
         include_all=args.all,
         jobs=JobReader(),
+        codex=CodexReader(codex_home()),
     )
 
     def collect(refresh_all: bool) -> Snapshot:

@@ -167,6 +167,12 @@ def init_repo(path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_codex_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A test must never read the user's own Codex sessions."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex"))
+
+
+@pytest.fixture(autouse=True)
 def _no_real_claude_list(monkeypatch: pytest.MonkeyPatch) -> None:
     """The readout must never ask the real ``claude`` for its agents during a test."""
     from agentview.sources import jobs
