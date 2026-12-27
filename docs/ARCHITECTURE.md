@@ -575,9 +575,14 @@ it. The hook exits with 0 whatever happens. A mode other than 0600 is corrected;
 content.
 
 Claude Code takes one opening prompt. Without open work, or without `--continue`, it is `/color red`. With open
-work, `--continue` uses it to make agentmanager go on. A resumed conversation keeps its colour (seen in
-v2.1.358), so only a new one that goes on is without it, and `agentview manager` says so. If the last
-conversation is still open, the new one leaves the open work to it. A Windows batch file cannot be given
+work, `--continue` uses it to make agentmanager go on. A resumed conversation then has the last colour that
+its transcript records (`agent-color`; seen in v2.1.358). A new one has none, and neither has one that began
+with `/clear`, so `agentview manager` says so whenever that colour is not red.
+
+There is one `now.md`, so `--continue` leaves the open work alone while any running session in the registry
+is named agentmanager, whatever its directory. The name is what counts, because `/clear` gives a session a new
+id. If that session belongs to the current directory, by its cwd or its transcript, `--continue` also starts a new
+conversation instead of reopening the one from before the `/clear`. A Windows batch file cannot be given
 JSON safely, so there agentmanager starts without the hooks, and `agentview manager` says that too.
 
 ## Terminal safety

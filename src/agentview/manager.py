@@ -29,11 +29,13 @@ from agentview import notes
 from agentview.cli import parse_interval
 from agentview.colors import MANAGER_COLOR
 from agentview.errors import EXIT_UNAVAILABLE
-from agentview.model import MANAGER_NAME
+from agentview.model import MANAGER_NAME, SessionRecord
 from agentview.paths import (
     batch_file_unsafe,
     claude_home,
     configured_roots,
+    exists,
+    normalize_path,
     project_slug,
     sanitize_display,
 )
@@ -143,6 +145,10 @@ def _answered_manager(fh: BinaryIO) -> bool:
     return False
 
 
+def _transcripts(home: Path, cwd: Path) -> Path:
+    return home / "projects" / project_slug(str(cwd))
+
+
 def last_conversation(home: Path, cwd: Path) -> str | None:
     """The session id of the newest agentmanager conversation held in ``cwd``.
 
@@ -150,7 +156,7 @@ def last_conversation(home: Path, cwd: Path) -> str | None:
     """
     candidates: list[tuple[float, Path]] = []
     try:
-        for path in (home / "projects" / project_slug(str(cwd))).glob("*.jsonl"):
+        for path in _transcripts(home, cwd).glob("*.jsonl"):
             if SESSION_ID.fullmatch(path.stem) and path.is_file():
                 candidates.append((path.stat().st_mtime, path))
     except OSError:
@@ -165,10 +171,39 @@ def last_conversation(home: Path, cwd: Path) -> str | None:
     return None
 
 
-def is_open(home: Path, session_id: str) -> bool:
-    """True when a running Claude Code process may have this conversation open."""
+def is_red(transcript: Path) -> bool:
+    """Whether a conversation is known to have agentmanager's colour, which it then keeps when it is
+    resumed. One that ``/clear`` began has none."""
+    try:
+        with open_regular(transcript) as fh:
+            for data in _blocks_from_end(fh):
+                if b'"agent-color"' not in data:
+                    continue
+                for line in reversed(complete_lines(data)):
+                    record = parse_record(line) if len(line) <= MAX_LINE_BYTES else None
+                    if record is not None and record.get("type") == "agent-color":
+                        return record.get("agentColor") == MANAGER_COLOR
+    except OSError:
+        pass
+    return False
+
+
+def open_managers(home: Path, conversation: str | None) -> list[SessionRecord]:
+    """The running sessions that may be agentmanager, in any directory: by their name, which they
+    keep through a ``/clear``, or because they have ``conversation`` open."""
     records, _notices = SessionReader(home).read_all()
-    return any(r.session_id == session_id and r.liveness != "dead" for r in records)
+    return [
+        r
+        for r in records
+        if r.liveness != "dead" and (r.name == MANAGER_NAME or r.session_id == conversation)
+    ]
+
+
+def _is_from(session: SessionRecord, home: Path, cwd: Path) -> bool:
+    """Whether a session belongs to ``cwd``: its transcript stays there when it works elsewhere."""
+    return normalize_path(session.cwd) == normalize_path(cwd) or exists(
+        _transcripts(home, cwd) / f"{session.session_id}.jsonl"
+    )
 
 
 def hook_settings(python: str) -> str:
@@ -249,15 +284,22 @@ def launch(
         return EXIT_UNAVAILABLE
 
     resume = None
-    carry_on = False
+    carry_on = red = False
     if continue_last:
         home = claude_home(env)
         resume = last_conversation(home, cwd)
-        if resume is not None and is_open(home, resume):
-            print("The last agentmanager conversation is already open; starting a new one.")
-            resume = None  # and the open work is that one's: two would start it twice
-        else:
-            carry_on = notes.has_open_work()
+        others = open_managers(home, resume)
+        if any(_is_from(other, home, cwd) for other in others):
+            print("agentmanager is already open in this directory; starting a new conversation.")
+            resume = None
+        carry_on = notes.has_open_work()
+        if carry_on and others:  # there is one now.md, and two would start its work twice
+            where = sanitize_display(str(others[0].cwd))
+            print(f"The open work is left to the agentmanager that is open in {where}.")
+            carry_on = False
+        red = (
+            carry_on and resume is not None and is_red(_transcripts(home, cwd) / f"{resume}.jsonl")
+        )
 
     # A batch file cannot be given JSON safely: cmd.exe interprets its quotes.
     settings = hook_settings(sys.executable)
@@ -283,7 +325,7 @@ def launch(
             return EXIT_UNAVAILABLE
         _open_view(roots, interval, include_all, no_split, env, cwd)
         print("Continuing agentmanager here." if resume else "Starting agentmanager here.")
-        if carry_on and resume is None:  # Claude Code keeps the colour only of a resumed session
+        if carry_on and not red:  # the one opening prompt is taken
             print(f"It goes on with its open work first; /color {MANAGER_COLOR} makes it red.")
         if not hooked:
             print("It starts without its hooks, which a Windows batch file cannot be given.")

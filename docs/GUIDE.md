@@ -67,7 +67,7 @@ it and accept the trust prompt; worktrees created beside it are then trusted too
 it prints the command to run in a second window.
 
 `agentview manager --continue` reopens the last agentmanager conversation held in the current
-directory, or starts a new one if there is none or it is still open. If agentmanager had
+directory, or starts a new one if there is none or agentmanager is still open there. If agentmanager had
 [open work](#how-it-keeps-its-place), it goes on with that by itself. `--remote-control [NAME]`
 connects the session to Claude Code's Remote Control, so you can reach it from your phone or
 claude.ai/code. Together they suit a machine that starts agentmanager by itself.
@@ -120,10 +120,11 @@ your settings, so your other sessions do not have them, nor do the agents that i
   Claude Code shows you that text when it is done.
 
 After `agentview manager --continue`, agentmanager goes on with the work in `now.md` without waiting for a
-message, unless its last conversation is still open elsewhere. If there is no conversation to reopen, it
-goes on in a new one, which is not red in Claude Code until you type `/color red`. To have it forget its
-open work, delete `now.md` or empty it. When a piece of work is done, `/clear` starts a fresh conversation at
-little cost; agentmanager is shown `now.md` again, and reads the briefs it needs.
+message, unless an agentmanager is still open, in this or any other directory: then the work is left to that
+one. If there is no conversation to reopen, it goes on in a new one. That one, or a reopened one that began
+with `/clear`, is not red in Claude Code until you type `/color red`; `agentview manager` says when that is
+so. To have it forget its open work, delete `now.md` or empty it. When a piece of work is done, `/clear`
+starts a fresh conversation at little cost; agentmanager is shown `now.md` again, and reads the briefs it needs.
 
 ### Permissions
 
@@ -329,8 +330,9 @@ you ask.
 - Working phrases and subagent state are inferred from transcripts.
 - Codex does not record that it waits for an approval, so a Codex conversation of your own shows as
   working then.
-- agentmanager is always red, here and in Claude Code. Other agents' colours are stable per
-  session but may not match a colour chosen with `/color`, which agentview does not read.
+- agentmanager is always red here, and in Claude Code [with two exceptions](#how-it-keeps-its-place). Other
+  agents' colours are stable per session but may not match a colour chosen with `/color`, which agentview
+  does not read.
 - The shared-worktree warning means two active agents are in one worktree, not that they
   touched the same file.
 - The branch graph is a schematic; the exact ahead/behind numbers are printed beside it. They compare

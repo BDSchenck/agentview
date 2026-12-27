@@ -252,11 +252,18 @@ def test_the_permission_choice_travels_from_the_manager_to_the_worker(
 
 
 def _conversation(
-    home: Path, cwd: Path, session: str, age: int, *names: str, answered: bool = True
+    home: Path,
+    cwd: Path,
+    session: str,
+    age: int,
+    *names: str,
+    answered: bool = True,
+    colors: tuple[str, ...] = ("red",),
 ) -> None:
     folder = home / "projects" / manager.project_slug(str(cwd))
     folder.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, str]] = [{"type": "agent-name", "agentName": n} for n in names]
+    records += [{"type": "agent-color", "agentColor": color} for color in colors]
     if answered:
         records.append({"type": "assistant"})
     path = folder / f"{session}.jsonl"
@@ -386,29 +393,93 @@ def test_continue_goes_on_with_open_work(
     assert _launched(monkeypatch, cwd, home)[-1] == "/color red"  # nobody asked it to go on
 
 
-def test_a_new_conversation_that_goes_on_says_that_it_has_no_colour(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, capsys
+@pytest.mark.parametrize(
+    ("colors", "red"),
+    [
+        (None, False),
+        ((), False),
+        (("red",), True),
+        (("red", "blue"), False),
+        (("blue", "red"), True),
+    ],
+)
+def test_going_on_in_a_conversation_that_is_not_red_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, capsys, colors, red: bool
 ) -> None:
-    """Claude Code keeps the colour of a conversation that it resumes, and takes one prompt."""
+    """Claude Code takes one prompt, and keeps the last colour of a conversation that it resumes: a
+    new one (``None``) and one that ``/clear`` began have none."""
     home, cwd = tmp_path / "home", tmp_path / "work"
     notes_path.write_text("- land api\n", encoding="utf-8")
+    if colors is not None:
+        _conversation(home, cwd, "wanted", 0, "agentmanager", colors=colors)
     command = _launched(monkeypatch, cwd, home, continue_last=True)
-    assert "--resume" not in command and command[-1] == manager.CARRY_ON
-    assert "/color red" in capsys.readouterr().out
-    _conversation(home, cwd, "wanted", 0, "agentmanager")
-    assert "--resume" in _launched(monkeypatch, cwd, home, continue_last=True)
-    assert "/color red" not in capsys.readouterr().out
+    assert ("--resume" in command) is (colors is not None)
+    assert command[-1] == manager.CARRY_ON
+    assert ("/color red" in capsys.readouterr().out) is not red
 
 
-def test_open_work_is_left_to_the_conversation_that_is_already_open(
+def test_a_colour_far_back_is_found(tmp_path: Path) -> None:
+    path = transcript_path(tmp_path, "/work", "long")
+    filler = [{"type": "user", "message": "x" * (512 * 1024)}] * 8
+    write_jsonl(path, [{"type": "agent-color", "agentColor": "red"}, *filler])
+    assert manager.is_red(path)
+    assert not manager.is_red(path.with_name("missing.jsonl"))
+
+
+def _running(home: Path, cwd: Path, session: str, name: str, pid: int | None = None) -> None:
+    pid = os.getpid() if pid is None else pid
+    (home / "sessions").mkdir(parents=True, exist_ok=True)
+    entry = {"pid": pid, "sessionId": session, "name": name, "cwd": str(cwd)}
+    (home / "sessions" / f"{pid}.json").write_text(json.dumps(entry), encoding="utf-8")
+
+
+@pytest.mark.parametrize(("folder", "recorded"), [("work", True), ("else", True), ("work", False)])
+def test_an_agentmanager_open_here_after_a_clear_keeps_its_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, capsys, folder, recorded
+) -> None:
+    """``/clear`` gives it a new session id, whose conversation has no answer yet. It may work in
+    another folder, or have no transcript yet."""
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    notes_path.write_text("- land api\n", encoding="utf-8")
+    _conversation(home, cwd, "before", 10, "agentmanager")
+    if recorded:
+        _conversation(home, cwd, "cleared", 0, "agentmanager", answered=False, colors=())
+    _running(home, tmp_path / folder, "cleared", "agentmanager")
+    command = _launched(monkeypatch, cwd, home, continue_last=True)
+    assert "--resume" not in command and command[-1] == "/color red"
+    out = capsys.readouterr().out
+    assert "already open in this directory" in out and "open work is left to" in out
+
+
+@pytest.mark.parametrize("held_here", [False, True])
+def test_an_agentmanager_open_in_another_directory_keeps_its_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, capsys, held_here: bool
+) -> None:
+    home, harbor, lighthouse = (tmp_path / name for name in ("home", "harbor", "lighthouse"))
+    notes_path.write_text("- land api\n", encoding="utf-8")
+    _running(home, harbor, "theirs", "agentmanager")
+    if held_here:
+        _conversation(home, lighthouse, "ours", 0, "agentmanager")
+    command = _launched(monkeypatch, lighthouse, home, continue_last=True)
+    assert ("--resume" in command) is held_here and command[-1] == "/color red"
+    assert f"left to the agentmanager that is open in {harbor}" in capsys.readouterr().out
+    notes_path.unlink()
+    _launched(monkeypatch, lighthouse, home, continue_last=True)
+    assert "left to" not in capsys.readouterr().out
+
+
+def test_other_sessions_and_a_crashed_agentmanager_do_not_keep_it_from_going_on(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path
 ) -> None:
     home, cwd = tmp_path / "home", tmp_path / "work"
-    _conversation(home, cwd, "wanted", 0, "agentmanager")
     notes_path.write_text("- land api\n", encoding="utf-8")
-    monkeypatch.setattr(manager, "is_open", lambda home, session: True)
+    _conversation(home, cwd, "wanted", 0, "agentmanager")
+    _running(home, cwd, "worker", "api")
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    _running(home, cwd, "wanted", "agentmanager", pid=ended.pid)
     command = _launched(monkeypatch, cwd, home, continue_last=True)
-    assert "--resume" not in command and command[-1] == "/color red"
+    assert "--resume" in command and command[-1] == manager.CARRY_ON
 
 
 def test_a_batch_file_starts_without_the_hooks(

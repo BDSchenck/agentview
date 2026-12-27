@@ -16,7 +16,8 @@
 - ACTIVITY shows the real command instead of the `cd PATH &&` before it.
 - A new worktree no longer looks ahead by commits that are not pushed yet: linked worktrees are compared
   with the main checkout's branch, and only the main checkout with origin.
-- agentmanager is always red, here and in Claude Code.
+- agentmanager is red here, and in Claude Code too unless it goes on with open work in a conversation that
+  has no colour yet, which `agentview manager` then says.
 
 ### Starting and closing agents
 
@@ -57,7 +58,8 @@
 - It fits the process to the size of the work, and if you allow Codex, uses it for tests, audits and work
   that a builder has failed at.
 - `agentview manager --continue` reopens the directory's last conversation, and goes on by itself if work was
-  open. `--remote-control [NAME]` connects it to Claude Code's Remote Control.
+  open and no other agentmanager is running. `--remote-control [NAME]` connects it to Claude Code's Remote
+  Control.
 
 ### OpenAI Codex
 
