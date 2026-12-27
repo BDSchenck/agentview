@@ -20,10 +20,12 @@ def commit_id(n: int) -> str:
     return f"{n:040x}"
 
 
-def check(status: str = "COMPLETED", conclusion: str = "SUCCESS", name: str = "test") -> Any:
+def check(
+    status: str = "COMPLETED", conclusion: str = "SUCCESS", name: str = "test", at: str = ""
+) -> Any:
     return {
         "__typename": "CheckRun", "name": name, "workflowName": "CI", "status": status,
-        "conclusion": conclusion, "detailsUrl": "", "startedAt": "", "completedAt": "",
+        "conclusion": conclusion, "detailsUrl": "", "startedAt": at, "completedAt": "",
     }  # fmt: skip
 
 
@@ -41,7 +43,6 @@ class FakeGitHub:
     head: str = commit_id(1)
     on: dict[str, list[Any]] = field(default_factory=dict)  # commit -> its checks and statuses
     merge_state: str = "CLEAN"
-    decision: str = ""
     rows: list[Any] | None = None  # to answer something else
     down: bool = False
     asked: list[Change] = field(default_factory=list)
@@ -62,7 +63,6 @@ class FakeGitHub:
             "headRefOid": self.head,
             "isCrossRepository": False,
             "mergeStateStatus": self.merge_state,
-            "reviewDecision": self.decision,
             "statusCheckRollup": self.on.get(self.head, []),
             **changes,
         }

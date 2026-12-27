@@ -37,7 +37,7 @@ Outcome = Literal[
 Weight = Literal["tiny", "normal", "risky"]  # what a mistake in a change that is landed would cost
 # Where the pull request of such a change stands.
 PullState = Literal[
-    "in_review",  # none of the others: no verdict yet, or GitHub says that it cannot be merged yet
+    "in_review",  # none of the others, or it cannot be told
     "checks_running",
     "checks_failed",
     "changes_requested",  # the commit status "review" failed
@@ -172,6 +172,7 @@ class Agent:
     # A busy agent's last sign of activity, its subagents' included. None: not busy, or unknown.
     quiet_since: datetime | None = None
     pull_request: PullRequest | None = None  # only while its change is being landed
+    pull_request_error: str | None = None  # why the last question about it has no answer
 
 
 @dataclass(frozen=True, slots=True)
