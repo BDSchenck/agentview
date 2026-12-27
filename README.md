@@ -90,7 +90,7 @@ agentview manager --root ~/code/harbor --root ~/code/orbit
 ```
 
 This starts a Claude Code session named **agentmanager** with the readout beside it, and a
-[brief](src/agentview/AGENTMANAGER.md) that teaches it the workflow in the demo:
+[brief](src/agentview/AGENTMANAGER.md) that teaches it this workflow:
 
 1. **You ask for work.** It starts one background agent per task, each on its own branch in a new
    worktree:
@@ -99,7 +99,14 @@ This starts a Claude Code session named **agentmanager** with the readout beside
    agentview spawn api --repo . --base main --task "Add health responses and tests. Commit the finished work."
    ```
 
-2. **You ask it to wrap up.** It reviews each agent's work, merges it with ordinary Git, runs the
+   It can choose a `--model` and `--effort` for each, holds work that depends on another agent's,
+   and messages agents with corrections through Claude Code's own tools.
+
+2. **It checks what comes back.** It reviews the diff against the task and runs the repository's
+   checks before telling you the work is ready
+   ([how it works with agents](docs/GUIDE.md#working-with-agentmanager)).
+
+3. **You ask it to wrap up.** It merges each agent's work with ordinary Git, runs the
    tests, and closes the agent, removing its worktree and branch:
 
    ```bash

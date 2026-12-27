@@ -14,6 +14,41 @@ most Linux terminals, tmux).
 `--root` can be repeated, or set once with `AGENTVIEW_ROOTS` (`os.pathsep`-separated).
 agentview finds Claude Code's files through `CLAUDE_CONFIG_DIR`, defaulting to `~/.claude`.
 
+## Choosing an agent's model and effort
+
+`agentview spawn` takes an optional `--model` (an alias such as `sonnet`, or a full model name)
+and `--effort` (`low`, `medium`, `high`, `xhigh` or `max`), and passes them to Claude Code:
+
+```bash
+agentview spawn typos --repo . --base main --model sonnet --effort low --task "Fix the typos in docs/. Commit."
+```
+
+Without them Claude Code uses its own defaults. agentmanager leaves them out unless the work is
+clearly simple or hard, or you say which to use. agentview checks the form of a model name, not
+whether your account can use it.
+
+## Working with agentmanager
+
+You can hand agentmanager a whole piece of work and let it run:
+
+```text
+Add rate limiting to the API and a settings page for it. Merge each part once its checks pass.
+```
+
+- **It splits the work** by the files each agent owns, starts independent parts together (about
+  three or four at a time unless you ask for more) and lists what is queued. Work that depends on
+  another part waits until that part is merged, so it asks you first unless, as here, your
+  request already allows the merge.
+- **It talks to its agents** with Claude Code's own messaging tools. It is told when one
+  goes idle, and can send corrections, follow-up work and results another agent needs. It does
+  not answer questions or permission requests meant for you. If your Claude Code
+  lacks these tools it says so and works without them.
+- **It checks before it reports.** It reads the agent's report, reviews the diff against the
+  task, runs the repository's checks in that worktree, and gets a second review for substantial
+  or risky changes. After about two rounds of corrections it gives you what remains.
+
+These are instructions to a Claude Code session, not guarantees. What `close` checks is enforced.
+
 ## What close checks
 
 Close stops the agent (`claude stop`), removes it from Claude Code's list (`claude rm`),
@@ -24,6 +59,9 @@ agentview cannot read enough to rule that out), or if the worktree has uncommitt
 `__pycache__`, or work that is not merged. If something changes after the agent is stopped,
 close keeps the worktree and branch and reports exactly which steps were done. Nothing is
 forced, and agentview never signals an agent's process itself.
+
+Claude Code may end a finished agent's process by itself after a while. Close works then too: there
+is nothing left to stop, and every other check still applies.
 
 agentmanager asks before merging or closing anything unless your request already says to, as
 "merge all four into main and close the agents" does. Both commands also take `--json` and

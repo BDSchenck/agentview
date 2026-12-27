@@ -16,6 +16,15 @@
   names, accept the trust prompt, and run the same spawn again. The new worktree and branch
   are removed first; if anything changed them in the meantime they are kept, and the message
   says how to remove them.
+- **spawn refuses a model or effort**: `--effort` takes `low`, `medium`, `high`, `xhigh` or `max`.
+  `--model` takes an alias or full model name made of letters, digits and `. _ : / @ [ ] -`. If
+  spawn accepts a model but the agent fails straight away, open it to see whether Claude Code
+  knows that model.
+- **agentmanager says it cannot message agents**: your Claude Code does not offer `ListAgents` and
+  `SendMessage`. Updating it may help. Spawn, close and the readout work without them.
+- **An agent does not react to agentmanager's message**: an agent started with
+  `--ask-permissions` may hold it until you approve it, so open the agent. One whose process has
+  ended cannot receive messages until you open it again (`claude attach <id>`).
 - **spawn says the launch is unconfirmed**: the worktree and its record were kept. Check
   `claude agents` and the readout before trying again, so you don't start a second copy.
   `agentview close <name> --repo . --merged-into <base>` cleans up an unused worktree.

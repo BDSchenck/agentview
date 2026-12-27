@@ -203,6 +203,10 @@ def test_brief_documents_the_managed_workflow() -> None:
     assert "agentview close NAME_OR_SESSION_ID --repo PATH --merged-into BRANCH" in brief
     assert "claude attach" in brief
     assert "Never close agentmanager" in brief
+    for taught in ("ListAgents", "SendMessage", "ToolSearch", "notify_when_idle: true"):
+        assert taught in brief
+    assert "--model NAME" in brief and "--effort LEVEL" in brief
+    assert "Do not invent one" not in brief  # it used to say that there is no messaging
     # The brief must not suggest the shortcuts close is designed to refuse.
     for forbidden in ("--force", "branch -D", "reset --hard", "--discard-unpushed"):
         assert forbidden not in brief
