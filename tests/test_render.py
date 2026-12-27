@@ -13,6 +13,7 @@ from agentview.render import (
     branch_graph,
     format_age,
     format_count,
+    render_layout,
     render_snapshot,
     shorten_home,
 )
@@ -251,10 +252,10 @@ def test_header_starts_with_what_needs_the_user() -> None:
     ]
     header = text_of(snapshot(agents), 110).splitlines()[0]
     assert header.startswith(
-        "2 need you, 1 failed, 1 ready to review, 3 working  ·  agentview  ·  8 agents  ·  1 repo"
+        "2 need you, 1 failed, 1 ready to review, 3 working, 1 to close  ·  agentview  ·  8 agents"
     )
     tight = text_of(snapshot(agents), 62).splitlines()[0]
-    assert tight.startswith("2 need you, 1 failed, 1 ready to review, 3 working  ")
+    assert tight.startswith("2 need you, 1 failed, 1 ready to review, 3 working, 1 to close")
     assert "agentview" not in tight
     assert text_of(snapshot([agent("a", "waiting")]), 80).startswith("1 needs you  ·")
     assert text_of(snapshot([agent("a", "idle")]), 80).startswith("agentview  ·  1 agent")
@@ -313,3 +314,110 @@ def test_activity_gives_way_to_agents_when_height_is_tight() -> None:
         if height >= 26:
             assert "? Approve?" in out and out.count("reported:") == 5, height
     assert sections(26)[1] < roomy[1]
+
+
+def status_cell(agents, width: int, **tree) -> str:
+    """The first agent's status column."""
+    trees = (worktree("api", **tree),)
+    repos = (Repo("/r/.git", Path("/r"), "harbor", "#60a5fa", "main", trees),)
+    row = text_of(snapshot(agents, repos), width).splitlines()[3]
+    return " ".join(row[row.index("x") + 1 : row.index("api")].split())
+
+
+@pytest.mark.parametrize("width", [105, 70, 50])
+def test_how_long_an_agent_has_needed_the_user(width: int) -> None:
+    since = NOW - timedelta(hours=6)
+    asks = agent("x", "waiting", "needs you", status_since=since)
+    assert status_cell([asks], width) == "needs you 6h"
+    assert status_cell([replace(asks, status_since=None)], width) == "needs you"
+    assert status_cell([finished("x", "needs_you", status_since=since)], width) == "needs you 6h"
+
+
+def test_a_silent_busy_agent_is_quiet() -> None:
+    silent = agent("x", text="editing", quiet_since=NOW - timedelta(minutes=25))
+    for width, expected in ((105, "editing · quiet 25m"), (75, "editing · quiet 25m"), (50, "quiet 25m")):  # fmt: skip
+        assert status_cell([silent], width) == expected
+    long = replace(silent, status_text="waiting on a subagent")
+    assert status_cell([long], 105) == "quiet 25m"
+    recent = replace(silent, quiet_since=NOW - timedelta(minutes=9))
+    assert status_cell([recent], 105) == "editing"
+
+
+def test_loose_ends_are_counted_and_agentmanager_is_not_work() -> None:
+    ends = ("uncommitted_work", "stopped", "no_changes", "nothing_to_merge", "merged", "merged")
+    agents = [agent("agentmanager"), agent("w")]
+    agents += [finished(f"{end}{i}", end) for i, end in enumerate(ends)]
+    assert text_of(snapshot(agents), 100).startswith("4 to check, 1 working, 2 to close  ·")
+    assert text_of(snapshot([agent("agentmanager")]), 100).startswith("agentview  ·  1 agent")
+    asking = agent("agentmanager", "waiting", "needs you")
+    assert text_of(snapshot([asking]), 100).startswith("1 needs you  ·")
+    crowd = [*agents, asking, finished("f", "failed"), finished("r", "ready_to_review")]
+    tight = text_of(snapshot(crowd), 50).splitlines()[0]
+    assert tight.rstrip() == "1 needs you, 1 failed, 1 to review, 4 to check, …"
+
+
+@pytest.mark.parametrize(
+    ("tree", "words", "line"),
+    [
+        (dict(unmerged=2, changed=0), ("stopped, 2 commits left 4m", "stopped, 2 commits", "stopped w/ work"), "left: 2 unmerged commits"),
+        (dict(unmerged=0, changed=3), ("stopped, uncommitted work", "stopped, uncommitted", "stopped w/ work"), "left: uncommitted work"),
+        (dict(unmerged=1, untracked=1), ("stopped, commits + changes", "stopped, work remains", "stopped w/ work"), "left: 1 unmerged commit, uncommitted work"),
+        (dict(unmerged=0, changed=0), ("stopped 4m", "stopped 4m", "stopped 4m"), None),
+        (dict(unmerged=None, changed=None, untracked=None), ("stopped 4m", "stopped 4m", "stopped 4m"), None),
+        (dict(is_main=True, changed=3), ("stopped 4m", "stopped 4m", "stopped 4m"), None),
+    ],
+)  # fmt: skip
+def test_a_stopped_or_failed_agent_says_what_it_left(tree, words, line) -> None:
+    for outcome in ("stopped", "failed"):
+        for width, expected in zip((105, 70, 50), words, strict=True):
+            ended = [finished("x", outcome)]
+            shown = status_cell(ended, width, **tree)
+            assert shown.removesuffix(" 4m") == expected.replace("stopped", outcome).removesuffix(" 4m")  # fmt: skip
+            repos = (Repo("/r/.git", Path("/r"), "harbor", "#60a5fa", "main", (worktree("api", **tree),)),)  # fmt: skip
+            out = text_of(snapshot(ended, repos), width)
+            assert line in out if line else "left:" not in out
+
+
+def test_a_subagents_own_name_is_shown_when_both_do_not_fit() -> None:
+    def shown(name: str, width: int, sub: str | None = "id-api/1") -> str:
+        act = Activity("a", "id-api", sub, NOW, name, "blue", "Read", "x", "text", None, None, None)
+        lines = text_of(snapshot([agent("api")], activity=[act]), width).splitlines()
+        return lines[next(i for i, x in enumerate(lines) if x.startswith("ACTIVITY")) + 1]
+
+    assert " api/audit " in shown("api/audit", 105)
+    assert " audit " in shown("api/audit", 50) and "api/" not in shown("api/audit", 50)
+    assert " check the… " in shown("api/check the endpoints", 70)
+    assert "a/very-…" in shown("a/very-long-agent", 50, None)  # not a subagent
+
+
+def test_worktrees_give_way_before_agents_are_hidden() -> None:
+    agents = [agent(f"w{i}") for i in range(9)]
+    trees = tuple(worktree(f"t{i}") for i in range(9))
+    repos = (Repo("/r/.git", Path("/r"), "harbor", "#60a5fa", "main", trees),)
+    out = text_of(snapshot(agents, repos), 80, height=24, watch=True)
+    assert all(f"● w{i}" in out for i in range(9)) and "more agents" not in out
+    assert "WORKTREES" in out and "harbor  ·  trunk main" in out
+
+
+@pytest.mark.parametrize("height", range(12, 32))
+def test_the_selected_agent_is_always_on_screen(height: int) -> None:
+    agents = [agent(f"w{i:02d}") for i in range(20)]
+    ids = [a.id for a in agents]
+    top, previous_last = None, 0
+    for chosen in [*ids, *reversed(ids)]:
+        console = Console(width=80, file=io.StringIO(), color_system=None)
+        shown, rows = render_layout(
+            snapshot(agents), width=80, height=height, watch=True, selected=chosen, top=top
+        )
+        with console.capture() as captured:
+            console.print(shown)
+        lines = captured.get().splitlines()
+        assert len(lines) <= height and chosen in rows.values()
+        assert all(lines[row].startswith("● " + i.removeprefix("id-")) for row, i in rows.items())
+        first, last = ids.index(rows[min(rows)]), ids.index(rows[max(rows)])
+        assert (f"… {first} more above" in lines) == (first > 0)
+        hidden = 19 - last
+        assert any(x.startswith(f"… {hidden} more agents") for x in lines) == (hidden > 0)
+        if top is not None and ids.index(top) <= ids.index(chosen) <= previous_last:
+            assert rows[min(rows)] == top  # still on screen: nothing moved
+        top, previous_last = rows[min(rows)], last

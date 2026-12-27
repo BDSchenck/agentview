@@ -138,6 +138,9 @@ class View:
 
     selected: str | None = None  # an agent id
     hint: str | None = None
+    top: str | None = (
+        None  # the first agent on screen while one is highlighted: the scroll position
+    )
     keys: bool = True  # whether keys can be read at all (not when stdin is redirected)
 
 
@@ -165,6 +168,7 @@ def _readout(snapshot: Snapshot, width: int, height: int, view: View) -> Screen:
         selected=view.selected,
         hint=view.hint,
         keys=view.keys,
+        top=view.top,
     )
     return Screen(renderable, rows)
 
@@ -196,9 +200,9 @@ def attach_command(agent: Agent, claude: str | None = None) -> list[str] | str:
     return [found, "attach", job]
 
 
-def _move(rows: dict[int, str], selected: str | None, step: int) -> str | None:
-    """The agent ``step`` rows away from ``selected`` among those on screen, top to bottom."""
-    order = [rows[row] for row in sorted(rows)]
+def _move(order: list[str], selected: str | None, step: int) -> str | None:
+    """The agent ``step`` places from ``selected`` in the whole list, on screen or not: the next
+    frame scrolls to it."""
     if not order:
         return None
     if selected not in order:
@@ -286,7 +290,9 @@ def run_watch(
                         continue
                     if event.name in ("up", "down"):
                         step = -1 if event.name == "up" else 1
-                        view.selected = _move(screen.rows, view.selected, step)
+                        # Nothing to move through while the readout itself is not shown.
+                        listed = snapshot.agents if snapshot is not None and screen.rows else ()
+                        view.selected = _move([a.id for a in listed], view.selected, step)
                     elif event.name == "escape":
                         view.selected = None
                     elif event.name == "enter" and view.selected in screen.rows.values():
@@ -323,6 +329,7 @@ def run_watch(
                     if view.selected is not None and view.selected not in screen.rows.values():
                         view.selected = None  # it left, or no longer fits: nothing is highlighted
                         screen = frame(snapshot, current[0], current[1], view)
+                    view.top = screen.rows[min(screen.rows)] if screen.rows else None
                     live.update(screen.renderable, refresh=True)
                 time.sleep(0.05)
     except KeyboardInterrupt:
@@ -398,6 +405,7 @@ class _LiveDemo:
             selected_id=view.selected,
             hint=view.hint,
             keys=view.keys,
+            top=view.top,
         )
         return Screen(renderable, rows, left)
 

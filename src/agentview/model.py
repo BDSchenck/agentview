@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -33,9 +33,10 @@ Outcome = Literal[
     "finished",
 ]
 Attention = Literal[
-    "needs_you", "failed", "ready_to_review", "working", "rest"
+    "needs_you", "failed", "ready_to_review", "to_check", "working", "to_close", "rest"
 ]  # most urgent first
 ATTENTION_ORDER: dict[str, int] = {name: i for i, name in enumerate(get_args(Attention))}
+QUIET_AFTER = timedelta(minutes=10)  # a busy agent silent for longer is shown as quiet
 ActivityKind = Literal["file", "command", "pattern", "url", "query", "text"]
 
 
@@ -142,6 +143,8 @@ class Agent:
     outcome_text: str | None = None
     task: str | None = None  # its first human prompt
     result: str | None = None  # first useful line of its closing message, in its own words
+    # A busy agent's last sign of activity, its subagents' included. None: not busy, or unknown.
+    quiet_since: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +247,10 @@ def attention(agent: Agent) -> Attention:
         return "ready_to_review"
     if agent.status == "busy" or agent.outcome == "working":
         return "working"
+    if agent.outcome in ("stopped", "uncommitted_work", "no_changes", "nothing_to_merge"):
+        return "to_check"  # it ended, but not with work that is ready
+    if agent.outcome == "merged":
+        return "to_close"
     return "rest"
 
 

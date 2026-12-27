@@ -19,6 +19,7 @@ from pathlib import Path
 from agentview.colors import MANAGER_COLOR, agent_color, repo_color
 from agentview.model import (
     ATTENTION_ORDER,
+    QUIET_AFTER,
     SCHEMA_VERSION,
     Activity,
     Agent,
@@ -95,8 +96,8 @@ def _status_text(status: AgentStatus, doing: str | None) -> str:
 
 
 def _rest_order(agent: Agent) -> int:
-    """Among agents that want nothing: finished ones by what they left, then the others."""
-    if attention(agent) != "rest":
+    """Among ended agents: by what they left. Those without an outcome come last."""
+    if attention(agent) not in ("to_check", "to_close", "rest"):
         return 0
     return _OUTCOME_ORDER[agent.outcome] if agent.outcome else len(_OUTCOME_ORDER)
 
@@ -257,6 +258,12 @@ class SnapshotBuilder:
             waiting_for = record.waiting_for
             if waiting_for is None and job and outcome == "needs_you":
                 waiting_for = job.waiting_for
+            # "needs you 6h" must be the time it began to wait, so no stand-in is used for it.
+            since = record.status_updated_at
+            if since is None and status != "waiting" and outcome != "needs_you":
+                since = record.updated_at
+            if since is None and record.liveness == "dead":
+                since = summary.latest_at
             agents.append(
                 Agent(
                     id=record.session_id,
@@ -268,11 +275,7 @@ class SnapshotBuilder:
                     liveness=record.liveness,
                     status=status,
                     status_text=_status_text(status, summary.doing),
-                    status_since=(
-                        record.status_updated_at
-                        or record.updated_at
-                        or (summary.latest_at if record.liveness == "dead" else None)
-                    ),
+                    status_since=since,
                     waiting_for=(
                         sanitize_display(waiting_for, limit=200) or None if waiting_for else None
                     ),
@@ -290,6 +293,9 @@ class SnapshotBuilder:
                     outcome_text=OUTCOME_TEXT[outcome] if outcome else None,
                     task=self.transcripts.first_prompt(summary.path) if background else None,
                     result=summary.closing_text if outcome not in (None, "working") else None,
+                    quiet_since=(
+                        self._last_sign(record, summary, now) if status == "busy" else None
+                    ),
                 )
             )
             producers = [(None, name, summary)] + [
@@ -330,6 +336,19 @@ class SnapshotBuilder:
             today=today,
             notices=tuple(dict.fromkeys(notes)),
         )
+
+    def _last_sign(
+        self, record: SessionRecord, summary: TranscriptSummary, now: datetime
+    ) -> datetime | None:
+        """When a session or any of its subagents last did something that was recorded. Unknown
+        without a dated transcript record: silence cannot be told from a file we cannot read."""
+        if summary.path is None or summary.latest_at is None:
+            return None
+        signs = [summary.latest_at, record.status_updated_at, record.updated_at]
+        # Only asked when it matters: a subagent can be at work while its parent waits for it.
+        if now - summary.latest_at > QUIET_AFTER:
+            signs.append(self.transcripts.subagents_written_at(summary.path, record.session_id))
+        return max(sign for sign in signs if sign is not None)
 
     def _jobs(
         self, records: Sequence[SessionRecord]
