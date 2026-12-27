@@ -40,7 +40,7 @@
   request on GitHub. A risky change is merged only with your OK. It needs `gh`, signed in.
 - The row of the agent that built it shows where the pull request stands: `in review`, `checks running`,
   `checks failed`, `changes requested`, `ready to merge` or `needs your OK`, which the header counts as
-  needing you.
+  needing you. `--json` has the same in `pull_request`.
 - This is the first part of agentview that causes network use, and only when it is used.
 
 ### agentmanager
@@ -64,8 +64,8 @@
 ### For scripts
 
 - `--json --brief` leaves out the `activity` list, which is most of the snapshot.
-- Agents gain `provider`, `job_state`, `outcome`, `outcome_text`, `task`, `result`, `quiet_since` and
-  `pull_request`; worktrees gain `unmerged` and `merged`.
+- Agents gain `provider`, `job_state`, `outcome`, `outcome_text`, `task`, `result`, `quiet_since`,
+  `pull_request` and `pull_request_error`; worktrees gain `unmerged` and `merged`.
 - `pid` is `null` for an agent whose process has ended, and `status_since` is `null` for one that needs
   you when the time it began to wait is not known. `activity[].target` leaves out a leading `cd PATH &&`.
 

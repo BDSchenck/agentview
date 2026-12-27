@@ -90,8 +90,7 @@ Add rate limiting to the API and a settings page for it. Land each part once its
   not answer questions or permission requests meant for you. If your Claude Code
   lacks these tools it says so and works without them.
 - **It has finished work reviewed by someone else**, with [`agentview land`](#land), and then shows you
-  each example of the brief working. In a repository without GitHub, or if you ask for it, it reviews
-  and merges by itself.
+  each example of the brief working. It reviews and merges by itself only if you ask for that.
 - **It asks before landing, merging or closing** anything unless your request already says to, as
   "merge all four into main and close the agents" does, and before the first push to GitHub from a
   repository.
@@ -157,10 +156,13 @@ builder what is wrong, and in the end merge, update your main checkout and close
   the repository, where it would count as an uncommitted file. agentview keeps a copy that only you can
   read until `land-api` is closed.
 - **The weight** is what a mistake would cost: `tiny`, `normal` or `risky`. A risky change waits for
-  your OK, given in `land-api`'s session, or for you to merge it on GitHub.
+  your OK, given in `land-api`'s session, or for you to merge it on GitHub with "Create a merge commit"
+  (after a squash or rebase, `close` refuses, because the agent's own commits are not in `main`). Then
+  tell `land-api`, which does the rest. Keep it open until `api` is closed.
 - **Land refuses** when the builder is still at work or needs you, has uncommitted work or nothing to
   merge, is being landed already, or when the brief is missing or empty.
-- **You need** the [`gh`](https://cli.github.com) command, signed in. The agent acts as you there. Whether
+- **You need** the [`gh`](https://cli.github.com) command, signed in. Everything happens in `origin`'s
+  repository, also when that is a fork. The agent acts as you there. Whether
   GitHub itself insists on the review is up to the repository's rules: the verdict is the commit status
   `review`, which a rule can require. Without such rules, the agent's instructions are all that holds it
   back. agentview neither sets rules nor merges anything itself.
@@ -170,14 +172,15 @@ request, read once a minute:
 
 | Row | Meaning |
 |---|---|
-| `in review` | no verdict yet, or GitHub would not merge it yet: a conflict, or a rule in the way |
+| `in review` | anything else, such as: no verdict yet, checks that have not begun, a newer commit of `api`, a conflict, or a rule in the way |
 | `checks running`, `checks failed` | the repository's own checks |
 | `changes requested` | the `review` status failed |
-| `ready to merge` | everything passed |
-| `needs your OK` | everything passed, and the change is risky |
+| `ready to merge` | everything passed, and GitHub would merge it |
+| `needs your OK` | the same, and the change is risky |
 
 An answer older than five minutes shows its age (`7m old: checks running`), and after an hour it goes.
-Before there is a pull request, or without a working `gh`, the row looks as usual.
+Before there is a pull request, or without a working `gh`, the row looks as usual; `--json` says why
+GitHub could not be read (`pull_request_error`).
 
 ### What close checks
 
@@ -257,7 +260,8 @@ Other codes mean that it could not wait, for example 4 when no such agent is kno
 agentview installs no hooks and changes no settings, and uses the network only for work that you land.
 
 - **`agentview land` is the one part that causes network use.** The agent it starts pushes the branch and
-  opens a pull request on GitHub, with your account; on a public repository everybody can read both.
+  opens a pull request on GitHub, with your account; on a public repository everybody can read both, and
+  every commit behind them.
   Until that agent is closed, the readout runs `gh pr list` for that branch, at most once a minute, or
   once for a single snapshot. If you never use `land`, none of this happens.
 - **The readout only reads**: Claude Code's sessions and transcripts, `claude agents`, Codex's sessions,

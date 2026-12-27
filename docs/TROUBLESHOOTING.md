@@ -10,9 +10,11 @@
 - **Worktree numbers show `?`**: Git could not measure that worktree within its 2-second
   timeout, or `git` is not on `PATH` (a notice line says so).
 
-- **An agent that is being landed shows no pull request**: there must be an open one from its branch, and
-  `gh` must be on `PATH` and signed in (`gh auth status`). Run `gh pr list` in the main checkout to see
-  why it cannot answer. After a push, GitHub can need a minute to say whether it would merge.
+- **An agent that is being landed shows no pull request**: there must be an open one from its branch in
+  `origin`'s repository, whose URL must name GitHub itself and not an SSH alias, and `gh` must be on
+  `PATH` and signed in (`gh auth status`). `pull_request_error` in `agentview --json` says what went wrong.
+- **It stays `in review` although all is green**: GitHub would not merge it yet, or no check besides
+  `review` was reported although the repository has workflows, or the agent has committed since.
 
 ## agentmanager
 

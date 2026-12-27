@@ -244,35 +244,39 @@ for the whole frame.
 ## Pull requests
 
 `sources/github.py` looks only at changes that have a land agent, which the records say (see
-[Land](#land)): the builder's branch, base and weight. For each it runs, in the main checkout,
+[Land](#land)): the builder's branch, base and weight. For each it runs
 
 ```text
-gh pr list --state open --head <branch> --base <base> --json number,url,headRefOid,isCrossRepository,
-  mergeStateStatus,reviewDecision,statusCheckRollup
+gh pr list --repo <host/owner/name of origin> --state open --head <branch> --base <base>
+  --json number,url,headRefOid,isCrossRepository,mergeStateStatus,statusCheckRollup
 ```
 
-One small question per branch, because a busy repository's whole list with its checks takes GitHub ten
-seconds or fails. A repository is asked at most once a minute, in a thread of its own with a 10-second
-limit per question, so the watch loop never waits. One-shot and `--json` wait for the answer, up to the
-same limit. `GH_REPO` and inherited `GIT_*` variables are dropped, and gh may not prompt. A pull request
-from a fork is ignored: anybody can give its branch the same name.
+The repository is named because gh would choose the original in a clone of a fork; an SSH alias for
+GitHub's host is not resolved. It is one small question per branch, because a busy repository's whole list
+with its checks takes GitHub ten seconds or fails. A repository is asked at most once a minute, in a
+thread of its own with a 10-second limit per question, so the watch loop never waits. One-shot and
+`--json` wait up to 3 seconds. A gh that is still running when agentview ends is ended with it; only
+SIGKILL, or a SIGTERM to a single snapshot, can leave one behind. A pull request from a fork is ignored:
+anybody can give its branch the same name.
 
 | `state` | The first that applies |
 |---|---|
+| `in_review` | the pull request's head does not contain the tip of the builder's branch, or Git here cannot tell |
 | `changes_requested` | the commit status `review` failed |
 | `checks_failed` | any other status or check run failed, was cancelled or timed out |
 | `checks_running` | any has not ended, or ended in a way this version does not know |
-| `in_review` | there is no successful `review`, or `mergeStateStatus` is not `CLEAN` or `HAS_HOOKS` |
-| `needs_your_ok`, `ready_to_merge` | everything passed; the first for a risky change |
+| `needs_your_ok`, `ready_to_merge` | `review` succeeded, a check has passed, `mergeStateStatus` is `CLEAN` or `HAS_HOOKS`, and the builder is neither at work nor has uncommitted work; the first for a risky change |
+| `in_review` | anything else |
 
-For a risky change, `BLOCKED` with `REVIEW_REQUIRED` also counts as ready: that approval is what it
-waits for. GitHub lists the statuses of the pull request's head commit only, so a verdict on an earlier
-commit is gone after a push. A repository without checks can reach `ready_to_merge` with `checks`
-`null`.
+Of several runs of a check, by workflow and name, only the newest counts. GitHub lists the statuses of
+the pull request's head commit only, so a verdict on an earlier commit is gone after a push. When `review`
+is the only status, the checks may not have begun: that is ready only if the head commit has nothing in
+`.github/workflows`. A repository whose workflows never run on pull requests therefore stays `in_review`.
 
-When a question fails, the last answer stays for an hour, with a notice, and from five minutes on the row
-shows its age. Without an earlier answer nothing is shown and nothing is said. Once the builder's work is
-in the base here (`merged`), what GitHub said before is dropped.
+When a question fails, or has no answer yet, `pull_request_error` says so in `--json`. The last answer
+stays for an hour, with a notice, and from five minutes on the row shows its age. Without an earlier answer
+the readout shows nothing. Once the builder's work is in the base here (`merged`), what GitHub said before
+is dropped.
 
 ## Joining
 
@@ -310,7 +314,7 @@ Agent     id, pid (null once its process has ended), name, color, kind, liveness
           status_text, status_since, waiting_for, cwd, repo_id, worktree_id, latest_prompt, latest_prompt_at, last_activity_at,
           started_at, subagents[], context_tokens, provider, job_id, job_state, outcome,
           outcome_text, task, result, quiet_since,
-          pull_request{number, url, state, checks, review, commit, read_at}
+          pull_request{number, url, state, checks, review, commit, read_at}, pull_request_error
 Subagent  id, parent_session_id, name, description, agent_type, spawn_depth, cwd, worktree_id,
           status_text, last_activity_at
 Activity  id, session_id, subagent_id, timestamp, agent_name, agent_color, tool, target,
@@ -329,7 +333,8 @@ For background agents, `job_state` is Claude Code's own `working`, `blocked`, `d
 that is still listed has `status` and `liveness` `dead`; read `outcome` to see how it ended.
 `pull_request` is set on the builder of a change that is being landed: `state` is one of those
 [above](#pull-requests), `checks` is `running`, `failed` or `passed`, `review` is `failed` or `passed`,
-`commit` is the head they are about and `read_at` when GitHub was asked. All of these, and a worktree's
+`commit` is the head they are about and `read_at` when GitHub was asked. `pull_request_error` says why the
+last question has no answer; when both are `null`, there is no open pull request. All of these, and a worktree's
 `unmerged` and `merged`, are `null` when they do not apply or are not known. `color` is one of the
 eight Claude Code colour names. `activity` holds at most the newest 100 calls; with `--brief` the key is
 absent and everything else is the same.
@@ -428,6 +433,9 @@ on GitHub, set by the agent. Its instructions fit what close checks: it works on
 its own worktree, so the builder can be closed meanwhile, and returns to its own branch before it stops,
 since close refuses a worktree that is on anything else. `tests/test_land.py` runs those commands, as
 they stand in `GITMANAGER.md`, against real repositories.
+
+A land agent also stops when a risky change waits for the user. Its work is done once it has closed the
+builder, so until then `agentview wait land-NAME` adds that the builder is not closed.
 
 ### Close
 
