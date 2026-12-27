@@ -39,6 +39,7 @@ python -m venv .venv
 3. Open a pull request, as for any other change: `main` is protected, and takes it once its checks
    are green.
 4. When CI has also passed on the merge commit on `main`, tag that commit `vX.Y.Z` and push the tag.
+   Then give `main` the next `.dev0` version.
 5. Install the tag from a clean environment
    (`pipx install git+https://github.com/BDSchenck/agentview.git@vX.Y.Z`) and run `agentview --demo`
    and `agentview --demo --with-manager`.
