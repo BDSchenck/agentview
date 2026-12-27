@@ -152,6 +152,7 @@ def test_working(cx: Codex, tmp_path: Path) -> None:
     assert summary.latest_cwd == tmp_path / "b"
 
 
+@posix_only
 def test_finished(cx: Codex, tmp_path: Path) -> None:
     cx.rollout(1, tmp_path, started(), prompt("Go"), completed(message="## Summary\nAdded it."))
     session = cx.one()
@@ -174,6 +175,7 @@ def test_stopped(cx: Codex, tmp_path: Path) -> None:
     assert cx.one().state == "stopped"
 
 
+@posix_only
 def test_died_without_a_lock(cx: Codex, tmp_path: Path) -> None:
     cx.rollout(1, tmp_path, started(), prompt("Go"), call("exec_command", {"cmd": "ls"}))
     session = cx.one()
@@ -237,6 +239,7 @@ def test_a_session_that_does_not_say_what_it_is(cx: Codex, tmp_path: Path) -> No
     assert notices == ("skipped 1 Codex session(s) in a format agentview does not understand",)
 
 
+@posix_only
 def test_a_half_written_last_line_waits(cx: Codex, tmp_path: Path) -> None:
     path = cx.rollout(1, tmp_path, started(), prompt("Go"))
     reader, ids = cx.reader(), [TID.format(1)]
@@ -257,6 +260,7 @@ def test_a_half_written_first_line_is_not_a_strange_format(cx: Codex, tmp_path: 
     assert reader.read(NOW, requested=ids)[0][0].state == "finished"
 
 
+@posix_only
 def test_a_turn_that_began_before_the_tail(
     cx: Codex, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -288,6 +292,7 @@ def test_only_what_was_added_is_read(
     assert reader.read(NOW, requested=ids)[0][0].state == "finished"  # unchanged: not opened
 
 
+@posix_only
 def test_a_replaced_file_is_read_afresh(cx: Codex, tmp_path: Path) -> None:
     path = cx.rollout(1, tmp_path, started(), prompt("One"), completed(message="x" * 500))
     reader, ids = cx.reader(), [TID.format(1)]
@@ -414,6 +419,7 @@ def worktree(tmp_path: Path, git_env: None) -> Path:
     return path
 
 
+@posix_only
 def test_a_finished_run_shows_what_it_left(cx: Codex, claude_home: Path, worktree: Path) -> None:
     commit_file(worktree, "api.py", "x\n", "Add the API")
     patch = f"*** Begin Patch\n*** Update File: {worktree / 'api.py'}\n@@\n+x\n*** End Patch"

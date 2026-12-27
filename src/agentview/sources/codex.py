@@ -725,7 +725,10 @@ class CodexReader:
         try:
             info = rollout.path.stat()
             identity = (info.st_dev, info.st_ino)
-            if rollout.identity != identity or info.st_size < rollout.end:  # replaced
+            # Codex only ever adds to the file, so a shorter one is another file, even where the
+            # system has given it the old one's inode.
+            shorter = rollout.seen is not None and info.st_size < rollout.seen[0]
+            if rollout.identity != identity or shorter:
                 fresh = _Rollout(rollout.path, identity)
                 rollout.__dict__.update(fresh.__dict__)
             rollout.updated_at = datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)

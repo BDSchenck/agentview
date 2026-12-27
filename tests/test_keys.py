@@ -316,9 +316,8 @@ def test_enter_opens_a_codex_session_only_once_it_has_ended(
 
 
 def test_a_session_that_fails_names_its_command() -> None:
-    assert cli._run_attached(["/nonexistent/codex", "resume", "x"]) == (
-        "could not start codex resume: No such file or directory"
-    )
+    said = cli._run_attached(["/nonexistent/codex", "resume", "x"])  # the reason is the system's
+    assert said is not None and said.startswith("could not start codex resume: ")
 
 
 def test_attach_command_opens_background_agents_only() -> None:
