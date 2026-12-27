@@ -1,4 +1,4 @@
-"""Command-line entry point: ``agentview``, ``agentview manager``, ``spawn`` and ``close``."""
+"""Command-line entry point: ``agentview``, ``agentview manager``, ``spawn``, ``close``, ``log``."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Subcommands: 'agentview manager' starts the agentmanager companion session; "
             "'agentview spawn' and 'agentview close' start and close agents in worktrees of "
-            "their own. Add --help to any of them."
+            "their own; 'agentview log' shows what they did. Add --help to any of them."
         ),
     )
     mode = parser.add_mutually_exclusive_group()
@@ -465,6 +465,10 @@ def main(argv: list[str] | None = None) -> int:
         from agentview.lifecycle import main as lifecycle_main
 
         return lifecycle_main("spawn" if argv[0] == "spawn" else "close", argv[1:])
+    if argv and argv[0] == "log":
+        from agentview.history import main as log_main
+
+        return log_main(argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(argv)

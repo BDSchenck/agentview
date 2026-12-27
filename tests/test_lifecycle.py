@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from agentview import lifecycle
+from agentview import history, lifecycle
 from agentview.claude import ClaudeClient, ClaudeError
 from agentview.demo.world import _remove_tree
 from agentview.git_control import GitControl
@@ -1091,3 +1091,55 @@ def test_a_bad_task_file_is_refused_before_anything(
 def test_spawn_takes_exactly_one_kind_of_task(cli_rig: Rig, task: list[str]) -> None:
     assert lifecycle.main("spawn", spawn_args(cli_rig, *task)) == EXIT_INVALID
     assert cli_rig.fake.calls == []
+
+
+# --------------------------------------------------------------------------- history
+
+
+def test_spawn_and_close_are_remembered_without_the_task(cli_rig: Rig, history_path: Path) -> None:
+    rig = cli_rig
+    close = ["api", "--repo", str(rig.repo), "--merged-into", "main"]
+    start = git(rig.repo, "rev-parse", "main")
+    lifecycle.main("spawn", spawn_args(rig, "--task", "SECRET plan"))
+    commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
+    tip = git(rig.worker, "rev-parse", "HEAD")
+    assert lifecycle.main("close", close) == EXIT_REFUSED
+    git(rig.repo, "merge", "-q", "--no-ff", "--no-edit", "agentview/api")
+    assert lifecycle.main("close", close) == 0
+    rig.fake.launch_error = "SECRET plan failed"
+    lifecycle.main("spawn", spawn_args(rig, "--task", "SECRET plan"))
+    lifecycle.main("spawn", spawn_args(rig, "--task", "x", name="SECRET plan"))
+    lifecycle.main("spawn", ["api", "--repo", "SECRET plan", "--base", "SECRET", "--task", "x"])
+
+    assert "SECRET" not in history_path.read_text()
+    events, skipped = history.read(history_path)
+    assert skipped == 0
+    assert [(e.command, e.result, e.code, e.name) for e in events] == [
+        ("spawn", "done", None, "api"),
+        ("close", "refused", "unmerged", "api"),
+        ("close", "done", None, "api"),
+        ("spawn", "failed", "launch_failed", "api"),
+        ("spawn", "failed", "invalid_name", None),
+        ("spawn", "failed", "invalid_repo", "api"),
+    ]
+    spawned, _, closed, failed, _, lost = events
+    assert spawned.job_id == closed.job_id == "00000001" and spawned.session_id is not None
+    assert (spawned.commit, closed.commit) == (start, tip)
+    assert spawned.branch == "agentview/api" and spawned.base == "main"
+    assert failed.repo is not None and Path(failed.repo) == rig.repo and failed.completed == ()
+    assert lost.repo is None
+
+
+@pytest.mark.parametrize("error", [OSError("full"), RuntimeError("bug"), KeyboardInterrupt()])
+def test_a_history_that_cannot_be_written_changes_nothing(
+    cli_rig: Rig, monkeypatch: pytest.MonkeyPatch, capsys, error: BaseException
+) -> None:
+    def fail(*args: object) -> None:
+        raise error
+
+    monkeypatch.setattr(history, "append", fail)
+    assert lifecycle.main("spawn", spawn_args(cli_rig, "--task", "x", "--json")) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    cli_rig.finish_work()
+    argv = ["api", "--repo", str(cli_rig.repo), "--merged-into", "main"]
+    assert lifecycle.main("close", argv) == 0 and not cli_rig.worker.exists()

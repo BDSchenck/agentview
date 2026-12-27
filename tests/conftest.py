@@ -172,3 +172,13 @@ def _no_real_claude_list(monkeypatch: pytest.MonkeyPatch) -> None:
     from agentview.sources import jobs
 
     monkeypatch.setattr(jobs, "find_claude", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def history_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Tests must never write to the user's own history."""
+    from agentview import history
+
+    path = tmp_path / "history" / "test.jsonl"
+    monkeypatch.setattr(history, "history_file", lambda claude_home: path)
+    return path

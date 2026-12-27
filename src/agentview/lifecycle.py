@@ -14,7 +14,8 @@ close
     Then ``claude stop``, ``claude rm``, plain ``git worktree remove`` and plain
     ``git branch -d``, rechecking between steps. Nothing is forced.
 
-Both take ``--json`` and print exactly one JSON object.
+Both take ``--json`` and print exactly one JSON object, and both leave an entry in the history
+that ``agentview log`` shows.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from agentview import history
 from agentview.claude import (
     EFFORT_LEVELS,
     MAX_TASK_BYTES,
@@ -41,6 +43,7 @@ from agentview.claude import (
     task_problem,
 )
 from agentview.git_control import GitControl, GitError, Repository
+from agentview.history import Event
 from agentview.managed import (
     SESSION_ID,
     ManagedAgent,
@@ -79,6 +82,9 @@ class Outcome:
     attach_command: str | None = None
     model: str | None = None  # spawn: as requested; None leaves the choice to Claude Code
     effort: str | None = None
+    # For the history only: the main checkout, and the commit started from or merged.
+    repo: Path | None = None
+    commit: str | None = None
     error: LifecycleError | None = None
 
     @property
@@ -209,13 +215,13 @@ def _spawn(
         )
     )
     repository = git.repository(repo_arg.absolute())
-    main = repository.main
+    main = outcome.repo = repository.main
     if not git.valid_branch_name(main, base):
         raise LifecycleError(EXIT_INVALID, "invalid_branch", f"{base!r} is not a branch name.")
     claude.check_supported()
 
     with store.lock():
-        base_oid = git.branch_tip(main, base)
+        base_oid = outcome.commit = git.branch_tip(main, base)
         if base_oid is None:
             raise _refuse("unsafe_main", f"there is no local branch {base!r} in {main}.")
         # close merges back into this checkout, so it must be on the base already.
@@ -523,6 +529,7 @@ def _close(
             EXIT_INVALID, "invalid_selector", "Give an agent's exact name or full session id."
         )
     repository = git.repository(repo_arg.absolute())
+    outcome.repo = repository.main
     with store.lock():
         record = store.resolve(selector, common_dir=repository.common_dir)
         if record is None:
@@ -545,7 +552,7 @@ def _close(
             "branch_delete",
             "record_delete",
         ]
-        tip = _check_git(record, repository, git)
+        tip = outcome.commit = _check_git(record, repository, git)
 
         def kept(exc: LifecycleError, when: str) -> LifecycleError:
             reason = exc.message.removeprefix(f"Refusing to close {name}: ")
@@ -904,6 +911,40 @@ def _read_task(source: str) -> str:
         ) from exc
 
 
+def _remember(outcome: Outcome, selector: str, repo: Path) -> None:
+    """Add what happened to the history. Never fails: the work itself is already done.
+
+    Arguments are kept only once checked: a misquoted command can put its task anywhere."""
+    try:
+        agent = outcome.agent
+        name = agent.name if agent else selector if valid_name(selector) else None
+        session_id = agent.session_id if agent else None
+        if session_id is None and SESSION_ID.fullmatch(selector):
+            session_id = selector
+        where = outcome.repo or (repo.absolute() if exists(repo) else None)
+        event = Event(
+            time=datetime.now(timezone.utc),
+            command=outcome.command,
+            result="done"
+            if outcome.error is None
+            else "refused"
+            if outcome.exit_code == EXIT_REFUSED
+            else "failed",
+            code=outcome.error.code if outcome.error else None,
+            name=name,
+            repo=where.as_posix() if where else None,
+            branch=worker_branch(name) if name else None,
+            base=agent.base if agent else None,
+            session_id=session_id,
+            job_id=agent.job_id if agent else None,
+            commit=outcome.commit,
+            completed=tuple(outcome.completed),
+        )
+        history.append(history.history_file(claude_home()), event)
+    except (Exception, KeyboardInterrupt):  # noqa: BLE001 - see above
+        pass
+
+
 def _report(outcome: Outcome, as_json: bool) -> None:
     if as_json:
         sys.stdout.write(json.dumps(outcome.to_json()) + "\n")
@@ -984,5 +1025,6 @@ def main(command: Command, argv: list[str]) -> int:
         outcome.error = exc
     except KeyboardInterrupt:
         outcome.error = _interrupted()
+    _remember(outcome, args.name, args.repo)
     _report(outcome, as_json)
     return outcome.exit_code

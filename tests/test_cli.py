@@ -59,6 +59,7 @@ def test_watch_needs_a_terminal(capsys, empty_home) -> None:
         ["--interval", "inf"],
         ["--demo", "--root", "x"],
         ["--brief"],
+        ["log", "--since", "yesterday"],
     ],
 )
 def test_usage_errors(capsys, empty_home, argv) -> None:
