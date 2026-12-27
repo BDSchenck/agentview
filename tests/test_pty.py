@@ -117,9 +117,9 @@ class Program:
     def close(self) -> None:
         try:
             os.killpg(self.leader.pid, signal.SIGKILL)  # the program is in its group
-        except ProcessLookupError:
-            pass
-        self.leader.wait()
+        except (ProcessLookupError, PermissionError):
+            pass  # all of it has ended; macOS says the second while nobody has waited for the leader
+        self.leader.wait(timeout=10)  # and if that is not why, this says so
         self.report.close()
         for fd in (self.control, self.master, self.slave):
             os.close(fd)
