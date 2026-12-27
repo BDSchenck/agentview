@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Background agents show how they ended: ready to review, uncommitted work, no changes, failed,
+  stopped, or merged and closable. This combines `claude agents --json --all` with their
+  worktree's Git state.
+- AGENTS shows each background agent's original task and, once finished, the first line of its
+  report.
+- Finished background agents stay listed after Claude Code ends their process, while their
+  worktree exists; Enter reopens them.
+- The header starts with what needs you, and AGENTS is ordered the same way. ACTIVITY gives way
+  when height is tight.
+- `--json` adds `job_state`, `outcome`, `outcome_text`, `task` and `result` to agents, and
+  `unmerged` and `merged` to worktrees. `pid` is `null` for an agent whose process has ended.
+- `agentview spawn` takes `--model` and `--effort` and passes them to Claude Code. The JSON result
+  includes them when given.
+- `agentview close` no longer fails when an agent's process ends just before it is stopped.
+- agentmanager is now told to message its agents through Claude Code's own tools, check finished
+  work before reporting it, and hold dependent work until what it needs is merged.
 - agentmanager is always red: in the readout, and in Claude Code, which `agentview manager` now
   starts with `/color red`.
 - A missing `git` is reported as such when `PATH` holds a folder that cannot be read, as is common

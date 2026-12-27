@@ -89,12 +89,13 @@ window.
 
 ## What it reads
 
-agentview reads three local sources and joins them into one snapshot per frame:
+agentview reads four local sources and joins them into one snapshot per frame:
 
 | Source | What it gives |
 |---|---|
 | `~/.claude/sessions/*.json` | One file per running session: its status (`busy`, `idle`, `waiting`), name, folder and kind (`interactive`, or `bg` for a background agent). Every entry gets a PID liveness check, since crashed sessions can leave files behind. |
 | `~/.claude/projects/<folder>/<session>.jsonl` | Transcripts. Only a bounded tail is read (256 KB, widening to 4 MB if needed) to find the latest prompt, the current activity, recent tool calls and subagents. TODAY totals read forward incrementally instead. |
+| `claude agents --json --all` | Claude Code's own list of background agents, including finished ones: how each one ended. Asked at most every few seconds; without it the readout still works, without outcomes. |
 | `git worktree list`, `git status`, `git rev-list`, `git diff --shortstat` | Repository and worktree state, read-only, cached, and bounded per refresh in watch mode. |
 
 Each agent is placed in the worktree that contains its current working directory. File paths
