@@ -157,7 +157,6 @@ class CodexMeta:
     role: str | None
     depth: int
     cwd: Path
-    version: str | None
     started_at: datetime | None
     own_from: int  # earlier ordinals are history inherited from the parent
 
@@ -210,7 +209,6 @@ class CodexSession:
             started_at=self.meta.started_at,
             updated_at=self.updated_at,
             status_updated_at=self.state_since,
-            version=self.meta.version,
             # An ended process whose outcome cannot be read is "unknown", not merely ended.
             liveness="unknown" if self.state == "unknown" else self.liveness,
             provider="codex",
@@ -280,7 +278,6 @@ def parse_meta(record: Any, thread_id: str) -> CodexMeta | None:
     if parent is not None:
         kind = "subagent"
     depth, own_from = spawn.get("depth"), payload.get("subagent_history_start_ordinal")
-    version = payload.get("cli_version")
     return CodexMeta(
         thread_id=thread_id,
         parent_id=parent,
@@ -290,7 +287,6 @@ def parse_meta(record: Any, thread_id: str) -> CodexMeta | None:
         role=_label(payload.get("agent_role") or spawn.get("agent_role")),
         depth=depth if type(depth) is int and depth >= 0 else 1,
         cwd=Path(cwd),
-        version=version if isinstance(version, str) else None,
         started_at=parse_timestamp(payload.get("timestamp")),
         own_from=own_from if type(own_from) is int else 0,
     )

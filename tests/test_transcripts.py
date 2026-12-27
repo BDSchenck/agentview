@@ -31,7 +31,7 @@ SID = "00000000-0000-4000-8000-000000000001"
 
 def session(cwd: str, sid: str = SID) -> SessionRecord:
     return SessionRecord(
-        sid, 1, Path(cwd), cwd, None, "interactive", "busy", None, None, None, None, None, "alive"
+        sid, 1, Path(cwd), cwd, None, "interactive", "busy", None, None, None, None, "alive"
     )
 
 
@@ -249,7 +249,8 @@ def test_running_subagents(claude_home: Path) -> None:
         os.utime(sub_dir / name, (NOW.timestamp(), NOW.timestamp()))
 
     reader = TranscriptReader(claude_home)
-    running = reader.running_subagents(session(cwd), parent, NOW)
+    recent = reader.recent_subagents(session(cwd), parent, NOW)
+    running = [(sub, summary) for sub, summary, alive in recent if alive]
     assert [(s.name, s.status_text) for s, _ in running] == [
         ("Audit the endpoint", "searching the code")
     ]

@@ -257,12 +257,11 @@ def test_finished_subagents_are_recent_but_not_running(claude_home: Path) -> Non
     from agentview.model import SessionRecord
 
     record = SessionRecord(
-        sid, 1, Path("/w"), "/w", None, "interactive", "busy", None, None, None, None, None, "alive"
+        sid, 1, Path("/w"), "/w", None, "interactive", "busy", None, None, None, None, "alive"
     )
     reader = TranscriptReader(claude_home)
     ((sub, summary, running),) = reader.recent_subagents(record, parent, NOW)
     assert not running and summary.tools[0].tool == "Grep"
-    assert reader.running_subagents(record, parent, NOW) == []
     assert reader.recent_subagents(record, parent, NOW + timedelta(hours=2)) == []
 
 
@@ -515,7 +514,7 @@ def test_unprobeable_exact_path_falls_back_to_search(
     monkeypatch.setattr(Path, "is_file", is_file)
     cwd = str(claude_home.parent / "very-long")
     record = SessionRecord(
-        sid, 1, Path(cwd), cwd, None, "interactive", "busy", None, None, None, None, None, "alive"
+        sid, 1, Path(cwd), cwd, None, "interactive", "busy", None, None, None, None, "alive"
     )
     assert TranscriptReader(claude_home).locate(record) == shortened / f"{sid}.jsonl"
 

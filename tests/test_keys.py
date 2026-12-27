@@ -12,9 +12,20 @@ from rich.console import Console
 
 from agentview import cli, keys
 from agentview.cli import _move, attach_command
-from agentview.keys import ESCAPE_WAIT, Decoder, Event, KeyReader, parse
+from agentview.keys import ESCAPE_WAIT, Decoder, Event, KeyReader
 from agentview.model import Agent, Snapshot, Today
 from agentview.render import render_layout
+
+
+def parse(data: str) -> tuple[list[Event], str]:
+    """Decode ``data`` in one go; returns the events and any unfinished trailing input.
+
+    A trailing lone Escape counts as the Escape key here (there is nothing more to wait for).
+    """
+    decoder = Decoder()
+    events = decoder.feed(data, 0.0)
+    events += decoder.feed("", ESCAPE_WAIT)
+    return events, decoder.pending
 
 
 def test_arrows_vim_keys_enter_and_quit() -> None:

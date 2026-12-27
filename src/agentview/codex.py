@@ -1,4 +1,5 @@
-"""A small adapter for running the OpenAI Codex CLI in the background.
+"""A small adapter for running the OpenAI Codex CLI in the background, on Linux only: elsewhere
+agentview cannot tell whether a run is still going, so spawn and send refuse before they get here.
 
 ``codex exec`` has no background mode of its own, so agentview starts it detached, with its input
 closed and its output going to private files:
@@ -22,7 +23,6 @@ import json
 import os
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -32,14 +32,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agentview.claude import ClaudeError, claude_environment, model_problem, task_problem
-from agentview.paths import batch_file_unsafe, codex_home, exists, normalize_path
+from agentview.paths import codex_home, exists, normalize_path
 from agentview.sources.codex import (
     NOT_SIGNED_IN,
     USAGE_LIMIT,
     WriterLocks,
     failure_reason,
 )
-from agentview.sources.sessions import UUID
+from agentview.sources.sessions import UUID, process_start
 
 EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # Error codes that mean no run was left behind. ``launch_unconfirmed`` is not one of them.
@@ -53,7 +53,6 @@ NOT_STARTED = frozenset(
         "launch_timeout",
         "no_run_directory",
         "not_a_worktree",
-        "unsafe_batch_command",
     }
 )
 PROFILE = "agentview-worktree"
@@ -80,7 +79,7 @@ class CodexRun:
 
     thread_id: str
     pid: int
-    process_start: str | None  # as the system reports it; None where agentview cannot tell
+    process_start: str | None  # as the system reports it
     directory: Path  # holds the three files below; readable by the user only
 
     @property
@@ -195,37 +194,9 @@ def open_command(
 # --------------------------------------------------------------------------- processes
 
 
-def _process(pid: int) -> tuple[str, bool] | None:
-    """When a process started, as the system words it, and whether it is only waiting to be
-    collected by its parent. ``None``: no such process, or a system where this cannot be told."""
-    if pid <= 0 or sys.platform == "win32":
-        return None
-    if sys.platform == "linux":
-        try:
-            text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return None
-        fields = text.rpartition(")")[2].split()  # the name before ")" may hold spaces
-        return (fields[19], fields[0] in ("Z", "X")) if len(fields) > 19 else None
-    try:
-        result = subprocess.run(
-            ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    state, _, started = result.stdout.decode("ascii", errors="replace").strip().partition(" ")
-    return (started.strip(), state.startswith("Z")) if started.strip() else None
-
-
-def is_running(pid: int, started: str | None) -> bool:
-    """Whether the process saved at launch is still running, and not another one with its pid."""
-    process = _process(pid)
-    return process is not None and process == (started, False)
+def is_running(pid: int | None, started: str | None) -> bool:
+    """Whether the process saved at launch, if any, still runs, and not another one with its pid."""
+    return pid is not None and process_start(pid) == (started, False)
 
 
 # --------------------------------------------------------------------------- running Codex
@@ -318,8 +289,6 @@ class CodexClient:
         worktree: Path,
         message: str,
         *,
-        model: str | None = None,
-        effort: str | None = None,
         permissions: Permissions = "worktree",
     ) -> CodexRun:
         """Give an idle session its next message. The permissions are applied afresh."""
@@ -332,7 +301,7 @@ class CodexClient:
                 "that Codex session is still running and cannot take a message.",
                 "Wait until it has finished, or stop it first.",
             )
-        return self._start(worktree, message, thread_id, model, effort, permissions)
+        return self._start(worktree, message, thread_id, None, None, permissions)
 
     def command(
         self,
@@ -384,20 +353,12 @@ class CodexClient:
             model=model,
             effort=effort,
         )
-        if batch_file_unsafe(command):
-            raise CodexError(
-                3,
-                "unsafe_batch_command",
-                "codex is a Windows batch file and an argument contains characters cmd.exe "
-                "would interpret.",
-                "Install the native Codex binary.",
-            )
         env = dict(self.env)
-        if permissions == "worktree" and os.name != "nt":
+        if permissions == "worktree":
             cache = str(_cache_directory())
             env.update(XDG_CACHE_HOME=cache, npm_config_cache=str(Path(cache) / "npm"))
         process = self._spawn(command, worktree, env, run)
-        seen = _process(process.pid)  # not collected yet, so it is there even if it has ended
+        seen = process_start(process.pid)  # not collected yet, so it is there even if it has ended
         try:
             found = self._wait_started(process, run)
         except KeyboardInterrupt:
@@ -442,11 +403,6 @@ class CodexClient:
     def _spawn(
         self, command: Sequence[str], cwd: Path, env: Mapping[str, str], run: CodexRun
     ) -> subprocess.Popen[bytes]:
-        options: dict[str, Any] = {"start_new_session": True}
-        if sys.platform == "win32":
-            options = {
-                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-            }
         try:
             for path in (run.events, run.errors, run.last_message):
                 os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -458,7 +414,7 @@ class CodexClient:
                     stdin=subprocess.DEVNULL,
                     stdout=events,
                     stderr=errors,
-                    **options,
+                    start_new_session=True,
                 )
         except FileNotFoundError as exc:
             raise CodexError(3, "codex_unavailable", "the 'codex' command was not found") from exc

@@ -133,7 +133,7 @@ def _send(
             raise refuse("never_started", "its Codex session was never confirmed to have started")
         if git.find_worktree(repository.main, record.worktree) is None:
             raise refuse("unsafe_worktree", f"its worktree {record.worktree} is gone")
-        running = run.pid is not None and is_running(run.pid, run.process_start)
+        running = is_running(run.pid, run.process_start)
         reader = sessions()
         session = reader.find(record.session_id, datetime.now(timezone.utc))
         alive = session is not None and session.liveness == "alive"
@@ -172,7 +172,7 @@ def _codex_standing(record: ManagedAgent, reader: CodexReader) -> tuple[int, str
     run = record.codex
     assert run is not None and record.session_id is not None
     # The process first: once it is gone, the session's file is complete.
-    running = run.pid is not None and is_running(run.pid, run.process_start)
+    running = is_running(run.pid, run.process_start)
     session = reader.find(record.session_id, datetime.now(timezone.utc))
     if running or (session is not None and session.state == "working"):
         return None

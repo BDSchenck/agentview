@@ -251,19 +251,6 @@ def _tests_ran(count: int) -> str:
     return "\n".join([*shown, "", "-" * 70, f"Ran {count} tests in 0.041s", "", "OK"])
 
 
-def _diff(key: str) -> str:
-    """The start of the diff agentmanager reviews before merging."""
-    changes = {
-        "api": ("src/api.py", API),
-        "ui": ("src/dashboard.py", DASHBOARD),
-        "tests": ("tests/test_cli.py", CLI_TESTS),
-        "docs": ("docs/quickstart.md", QUICKSTART),
-    }
-    path, contents = changes[key]
-    added = "\n".join(f"+{line}" for line in contents.splitlines())
-    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{added}"
-
-
 def _merged(key: str) -> str:
     changed = {"api": 2, "ui": 2, "tests": 1, "docs": 2}[key]
     return f"Merge made by the 'ort' strategy.\n {changed} files changed"

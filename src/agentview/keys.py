@@ -179,17 +179,6 @@ class Decoder:
         return events, ""
 
 
-def parse(data: str) -> tuple[list[Event], str]:
-    """Decode ``data`` in one go; returns the events and any unfinished trailing input.
-
-    A trailing lone Escape counts as the Escape key here (there is nothing more to wait for).
-    """
-    decoder = Decoder()
-    events = decoder.feed(data, 0.0)
-    events += decoder.feed("", ESCAPE_WAIT)
-    return events, decoder.pending
-
-
 def input_is_terminal() -> bool:
     try:
         return sys.stdin is not None and sys.stdin.isatty()

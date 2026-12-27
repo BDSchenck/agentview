@@ -274,10 +274,6 @@ class GitReader:
         self._env = git_environment()
         self._env.update(extra_env or {})  # the demo isolates its reads like its writes
 
-    def invalidate(self) -> None:
-        """Forget everything (used when the demo world is rebuilt)."""
-        self._cache = _Caches()
-
     def forget_discovery(self) -> None:
         """Rediscover repositories and worktrees on the next collect; keep measurements."""
         self._cache.common_dir.clear()

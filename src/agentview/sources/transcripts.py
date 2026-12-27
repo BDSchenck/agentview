@@ -574,16 +574,6 @@ class TranscriptReader:
             result.append((_subagent(session, path, meta, summary, modified), summary, running))
         return result
 
-    def running_subagents(
-        self, session: SessionRecord, parent_path: Path | None, now: datetime
-    ) -> list[tuple[Subagent, TranscriptSummary]]:
-        """Subagents that look alive: not marked finished and written to recently."""
-        return [
-            (sub, summary)
-            for sub, summary, running in self.recent_subagents(session, parent_path, now)
-            if running
-        ]
-
 
 def _subagents_in(session_folder: Path, *, strict: bool = False) -> list[Path]:
     """``<session>/subagents/agent-*.jsonl``, regular files only and no links on the way.

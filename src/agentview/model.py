@@ -62,7 +62,6 @@ class SessionRecord:
     started_at: datetime | None
     updated_at: datetime | None
     status_updated_at: datetime | None
-    version: str | None
     liveness: Liveness
     job_id: str | None = None  # Claude Code background jobs (kind "bg") carry a short job id
     provider: Provider = "claude"

@@ -230,10 +230,7 @@ def _resume_command(agent: Agent) -> list[str] | str:
     if found is None:
         return "codex is not on PATH"
     folder = agent.cwd if is_dir(agent.cwd) else None
-    command = open_command(agent.id, executable=found, folder=folder)
-    if batch_file_unsafe(command):
-        return "codex resolves to a batch file; run codex resume yourself"
-    return command
+    return open_command(agent.id, executable=found, folder=folder)
 
 
 def _move(order: list[str], selected: str | None, step: int) -> str | None:

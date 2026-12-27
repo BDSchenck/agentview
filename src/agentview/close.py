@@ -388,7 +388,7 @@ def _check_codex_ended(record: ManagedAgent, reader: CodexReader) -> None:
     if run is None or session_id is None:  # never known to have started
         return
     prefix = f"Refusing to close {record.name}: "
-    running = run.pid is not None and codex_cli.is_running(run.pid, run.process_start)
+    running = codex_cli.is_running(run.pid, run.process_start)
     session = reader.find(session_id, datetime.now(timezone.utc))
     liveness = session.liveness if session else reader.locks.state(session_id)[0]
     if running or (liveness == "alive" and (session is None or session.state == "working")):

@@ -432,7 +432,6 @@ class SnapshotBuilder:
                 started_at=job.started_at,
                 updated_at=None,
                 status_updated_at=None,
-                version=None,
                 liveness=pid_liveness(job.pid) if job.pid else "dead",
                 job_id=job.job_id,
             )

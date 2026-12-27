@@ -20,7 +20,7 @@ from conftest import git, init_repo
 
 SESSION = "01a00000-0000-7000-8000-000000000001"
 FAKE = Path(__file__).with_name("fakecodex.py")
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="the fake codex is a POSIX script")
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Codex agents are Linux-only")
 
 
 class World:
