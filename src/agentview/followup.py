@@ -155,11 +155,20 @@ def wait(
                 raise
             at = None
         if at is not None:
-            return at[0], f"{record.name} {at[1]}"
+            return at[0], f"{record.name} {at[1]}{_not_landed(record, store)}"
         left = deadline - monotonic()
         if left <= 0:
             return EXIT_STILL_WORKING, f"{record.name} is still working"
         sleep(min(WAIT_POLL, left))
+
+
+def _not_landed(record: ManagedAgent, store: ManagedStore) -> str:
+    """A land agent also stops when it waits for the user, or gives up: its work is done only when
+    it has closed the builder."""
+    if record.landing is None:
+        return ""
+    builder = store.resolve(record.landing.builder, common_dir=record.common_dir)
+    return f", but {builder.name} is not closed: read what it reported" if builder else ""
 
 
 def standing(

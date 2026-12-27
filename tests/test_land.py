@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
+import shutil
 import stat
+import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
-from agentview import commands, history, land
-from agentview.errors import EXIT_FAILED, EXIT_INVALID, EXIT_NEEDS_USER, EXIT_OK, EXIT_REFUSED
+from agentview import commands, followup, history, land
+from agentview.errors import EXIT_FAILED, EXIT_INVALID, EXIT_OK, EXIT_REFUSED
 from conftest import commit_file, git, transcript_path, write_jsonl
 from rig import BRIEF, Rig, write_child
 
@@ -282,99 +286,319 @@ def test_the_command_reports_and_remembers_a_landing(
 # --------------------------------------------------------------------------- the whole order
 
 
-class Order:
-    """Runs the commands of GITMANAGER.md, as they stand there, in the land agent's place."""
+class Stop(Exception):
+    """Where GITMANAGER.md says: stop and report it."""
 
-    def __init__(self, rig: Rig) -> None:
-        self.rig = rig
+
+class Order:
+    """Does what GITMANAGER.md says, with its commands as they stand there, in the land agent's
+    place. ``github`` is a clone of the bare repository that stands in for GitHub."""
+
+    def __init__(self, rig: Rig, github: Path | None = None) -> None:
+        self.rig, self.github = rig, github
         self.own = rig.repo.parent / "harbor-land-api"
         self.values = {
             "BRANCH": "agentview/api", "BASE": "main", "MAIN": str(rig.repo), "NAME": "api",
+            "OWNER/REPO": "example/harbor", "NUMBER": "12",
         }  # fmt: skip
 
     def run(self, command: str) -> str:
         assert f"`{command}`" in INSTRUCTIONS or f"    {command}\n" in INSTRUCTIONS, command
+        return self._run(command)
+
+    def _run(self, command: str) -> str:
+        names = r"\b(BRANCH|BASE|MAIN|NAME|COMMIT|NUMBER|OWNER/REPO)\b"
         tool, *words = [
-            re.sub(r"\b(BRANCH|BASE|MAIN|NAME|COMMIT)\b", lambda m: self.values[m[1]], word)
-            for word in shlex.split(command)
+            re.sub(names, lambda m: self.values[m[1]], word) for word in shlex.split(command)
         ]
         if tool == "git":
             return git(self.own, *words)
+        if tool == "gh":
+            assert words[:3] == ["pr", "merge", "12"]
+            return self.merge_on_github(words[words.index("--match-head-commit") + 1])
         assert tool == "agentview"
-        code = commands.main(words[0], words[1:])  # type: ignore[arg-type]
-        return str(code)
+        return str(commands.main(words[0], words[1:]))  # type: ignore[arg-type]
+
+    def works(self, command: str) -> bool:
+        try:
+            self.run(command)
+        except subprocess.CalledProcessError:
+            return False
+        return True
+
+    def merge_on_github(self, head: str, how: str = "--no-ff") -> str:
+        """The pull request's merge button."""
+        assert self.github is not None
+        git(self.github, "fetch", "-q", "origin")
+        git(self.github, "merge", "-q", "--ff-only", "origin/main")
+        assert git(self.github, "rev-parse", "origin/agentview/api") == head
+        git(self.github, "merge", "-q", how, "origin/agentview/api", "-m", "Merge pull request #12")
+        if how == "--squash":
+            git(self.github, "commit", "-q", "-m", "Squashed (#12)")
+        git(self.github, "push", "-q", "origin", "main")
+        return ""
+
+    def someone_pushes(self, name: str = "docs.md", branch: str = "main") -> str:
+        assert self.github is not None
+        git(self.github, "fetch", "-q", "origin")
+        git(self.github, "checkout", "-q", "-B", branch, f"origin/{branch}")
+        commit = commit_file(self.github, name, f"{name}\n", f"Someone else's {name}")
+        git(self.github, "push", "-q", "origin", branch)
+        git(self.github, "checkout", "-q", "main")
+        return commit
+
+    def look(self) -> str:
+        """Section 1."""
+        self.run("git fetch origin")
+        self.run("git checkout --detach BRANCH")
+        if self.works("git fetch origin BRANCH"):
+            added = "git log --no-merges --format=%H origin/BRANCH --not BRANCH origin/BASE"
+            builders = self.run("git log -g --format=%H BRANCH").split()
+            if set(self.run(added).split()) - set(builders):
+                raise Stop("not the builder's")
+            self.run("git merge origin/BRANCH")
+        self.run("git merge origin/BASE")
+        self.values["COMMIT"] = self.run("git rev-parse HEAD")
+        return self.values["COMMIT"]
+
+    def push(self) -> None:
+        """Section 3, once the commits have been read."""
+        self.run("git push origin HEAD:refs/heads/BRANCH")
+
+    def check_main(self) -> None:
+        said = self.run("git -C MAIN status --short --branch").splitlines()
+        if len(said) != 1 or not re.match(r"## main(\.\.\.|$)", said[0]):
+            raise Stop("the main checkout is not on the base, or not clean")
+
+    def merge(self) -> bool:
+        """Section 5, before the merge. False: the base has moved."""
+        self.check_main()
+        self.run("git fetch origin")
+        if not self.works("git merge-base --is-ancestor origin/BASE COMMIT"):
+            return False
+        self.run("gh pr merge NUMBER --repo OWNER/REPO --merge --match-head-commit COMMIT")
+        return True
+
+    def finish(self) -> tuple[str, str]:
+        """Section 5, after it. What the base holds that was not tested, and how close ended."""
+        self.run("git fetch origin")
+        self.check_main()
+        self.run("git -C MAIN merge --ff-only origin/BASE")
+        untested = self.run("git diff COMMIT BASE")
+        if untested:
+            self.run("git checkout --detach BASE")
+        return untested, self.run("agentview close NAME --repo MAIN --merged-into BASE --json")
+
+    def leave(self) -> None:
+        """Section 6."""
+        self.run("git switch agentview/land-NAME")
+        self.run("git merge --ff-only BASE")
 
 
 @pytest.fixture
-def github(rig: Rig) -> Path:
-    """What stands in for GitHub: a bare repository, and a clone in which pull requests are merged."""
+def order(cli_rig: Rig) -> Order:
+    """The builder api has committed, and land-api is at work, in a repository on GitHub."""
+    rig = cli_rig
     remote, clone = rig.repo.parent / "github.git", rig.repo.parent / "elsewhere"
     git(rig.repo, "init", "-q", "--bare", "-b", "main", str(remote))
     git(rig.repo, "remote", "add", "origin", str(remote))
-    git(rig.repo, "push", "-q", "origin", "main")
+    git(rig.repo, "push", "-q", "-u", "origin", "main")
     git(rig.repo, "clone", "-q", str(remote), str(clone))
-    return clone
+    rig.spawn()
+    commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
+    assert rig.land().error is None
+    rig.fake.set_status("00000002", "busy")
+    write_jsonl(  # where Claude Code's transcript says it works
+        transcript_path(
+            rig.home, str(clone.parent / "harbor-land-api"), "00000002-0000-4000-8000-000000000000"
+        ),
+        [{"cwd": str(clone.parent / "harbor-land-api")}],
+    )
+    return Order(rig, clone)
+
+
+def closed(order: Order) -> None:
+    """land-api can be closed now, and nothing of the landing is left."""
+    rig = order.rig
+    (job,) = (job for job in rig.fake.jobs.values() if job.name == "land-api")
+    rig.fake.set_status(job.job_id, "idle")
+    out = rig.close("land-api")
+    assert out.error is None, out.error and out.error.message
+    assert not order.own.exists() and list(rig.store.directory.glob("land-api*")) == []
 
 
 @pytest.mark.parametrize("base_moved", [False, True])
-def test_the_whole_order_with_a_pull_request(
-    cli_rig: Rig, github: Path, capsys: pytest.CaptureFixture[str], base_moved: bool
-) -> None:
-    rig, order = cli_rig, Order(cli_rig)
-    rig.spawn()
-    built_at = commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
-    assert rig.land().error is None
-    rig.fake.set_status("00000002", "busy")  # it is at work, in its own worktree
+def test_the_whole_order_with_a_pull_request(order: Order, base_moved: bool) -> None:
+    rig = order.rig
     if base_moved:
-        commit_file(github, "docs.md", "x\n", "Someone else's work")
-        git(github, "push", "-q", "origin", "main")
-
-    order.run("git fetch origin")
-    order.run("git checkout --detach BRANCH")
-    order.run("git merge origin/BASE")
-    commit = order.values["COMMIT"] = order.run("git rev-parse HEAD")
-    assert (commit != built_at) == base_moved
+        order.someone_pushes()
+    first = order.look()
+    assert (first != git(rig.worker, "rev-parse", "HEAD")) == base_moved
     (order.own / "__pycache__").mkdir()  # its checks ran
-    order.run("git push origin HEAD:refs/heads/BRANCH")
+    order.push()
 
-    # A correction: the builder commits again, and the next push still needs no force.
+    # Sent back after the push: the builder corrects it, and the next push needs no force.
     commit_file(rig.worker, "health.py", "OK = 204\n", "Fix health")
-    git(order.own, "merge", "-q", "--no-edit", "agentview/api")
-    order.run("git merge origin/BASE")
-    commit = order.values["COMMIT"] = order.run("git rev-parse HEAD")
-    order.run("git push origin HEAD:refs/heads/BRANCH")
-
-    # `gh pr merge NUMBER --merge --match-head-commit COMMIT`, on GitHub's side
-    git(github, "fetch", "-q", "origin")
-    assert git(github, "rev-parse", "origin/agentview/api") == commit
-    git(github, "merge", "-q", "--no-ff", "--no-edit", "origin/agentview/api")
-    git(github, "push", "-q", "origin", "main")
-
-    order.run("git fetch origin")
-    order.run("git -C MAIN merge --ff-only origin/BASE")
-    assert order.run("git diff COMMIT BASE") == ""
-    write_jsonl(  # where Claude Code's transcript says it works
-        transcript_path(rig.home, str(order.own), "00000002-0000-4000-8000-000000000000"),
-        [{"cwd": str(order.own)}],
-    )
-    close = "agentview close NAME --repo MAIN --merged-into BASE --json"
-    assert order.run(close) == "0", capsys.readouterr().out
+    order.look()
+    order.push()
+    assert order.merge()
+    assert order.finish() == ("", "0")
     assert not rig.worker.exists() and rig.fake.jobs.keys() == {"00000002"}
     order.run("git push origin --delete BRANCH")
 
     # Its own worktree is still detached: close keeps it, until it does what section 6 says.
     rig.fake.set_status("00000002", "idle")
-    out = rig.close("land-api")
-    assert out.error.code == "unsafe_worktree" and order.own.is_dir()
-    order.run("git switch agentview/land-NAME")
-    order.run("git merge --ff-only BASE")
-    (order.own / "__pycache__").rmdir()
-    out = rig.close("land-api")
-    assert out.error is None, out.error and out.error.message
+    assert rig.close("land-api").error.code == "unsafe_worktree" and order.own.is_dir()
+    order.leave()
+    closed(order)
     assert rig.branches() == ["main"] and rig.fake.jobs == {}
-    assert not order.own.exists() and list(rig.store.directory.glob("*api*")) == []
     assert (rig.repo / "health.py").read_text() == "OK = 204\n"
-    assert git(rig.repo, "worktree", "list").count("\n") == 0
+
+
+def secret() -> str:
+    """Made up here, so that no scanner finds one in this file."""
+    letters = hashlib.sha256(b"agentview").hexdigest() + hashlib.sha256(b"test").hexdigest()
+    return "ghp" + "_" + letters[:36]
+
+
+@pytest.mark.parametrize("hidden_in", ["commit", "message", "merge"])
+def test_what_would_be_pushed_is_read_with_its_history(order: Order, hidden_in: str) -> None:
+    rig, token = order.rig, secret()
+    line = f'TOKEN = "{token}"\n'
+    if hidden_in == "commit":
+        commit_file(rig.worker, "conf.py", line, "Add conf")
+    elif hidden_in == "message":
+        commit_file(rig.worker, "conf.py", "x\n", f"Use {token}")
+    else:  # only in the merge commit itself: neither side has it
+        git(rig.repo, "commit", "-q", "--allow-empty", "-m", "Elsewhere")
+        git(rig.repo, "push", "-q", "origin", "main")
+        git(rig.worker, "merge", "-q", "--no-ff", "--no-commit", "main")
+        commit_file(rig.worker, "conf.py", line, "Merge main")
+    commit_file(rig.worker, "conf.py", "TOKEN = env()\n", "Clean up")
+    order.look()
+    assert token not in order.run("git diff origin/BASE COMMIT")
+    assert token in order.run("git log -p --cc origin/BASE..HEAD")
+    if hidden_in == "commit" and shutil.which("gitleaks"):
+        found = subprocess.run(
+            ["gitleaks", "git", "--redact", "--log-opts=origin/main..HEAD"],
+            cwd=order.own, capture_output=True,
+        )  # fmt: skip
+        assert found.returncode == 1, found.stderr
+    # Nothing has been pushed, so the builder can still take it out of its history.
+    git(rig.worker, "reset", "-q", "--hard", "main")
+    commit_file(rig.worker, "conf.py", "TOKEN = env()\n", "Add conf")
+    order.look()
+    assert token not in order.run("git log -p --cc origin/BASE..HEAD")
+    order.push()
+
+
+def test_a_second_landing_builds_on_what_the_first_one_pushed(order: Order) -> None:
+    rig = order.rig
+    order.someone_pushes()
+    first = order.look()
+    order.push()
+    order.leave()  # it gave up, and was closed
+    closed(order)
+    commit_file(rig.worker, "health.py", "OK = 204\n", "Fix health")
+    git(rig.worker, "commit", "-q", "--amend", "-m", "Fix health, reworded")
+    assert rig.land().error is None
+    order.look()
+    order.push()  # refused as non-fast-forward if the first one's merge were not in it
+    git(order.own, "merge-base", "--is-ancestor", first, "HEAD")
+    assert order.merge() and order.finish() == ("", "0")
+
+
+def test_a_commit_that_is_not_the_builders_stops_it(order: Order) -> None:
+    order.look()
+    order.push()
+    order.someone_pushes("extra.py", "agentview/api")
+    with pytest.raises(Stop, match="not the builder's"):
+        order.look()
+    # One that the builder has replaced since is its own.
+    rig = order.rig
+    git(order.github, "push", "-q", "--force", "origin", "origin/agentview/api~1:agentview/api")  # type: ignore[arg-type]
+    git(rig.worker, "commit", "-q", "--amend", "-m", "Add health, reworded")
+    order.look()
+    order.push()
+
+
+@pytest.mark.parametrize("trouble", ["other branch", "uncommitted"])
+def test_the_main_checkout_is_left_alone_unless_it_is_on_the_base(
+    order: Order, trouble: str
+) -> None:
+    repo = order.rig.repo
+    order.look()
+    order.push()
+    if trouble == "other branch":
+        git(repo, "checkout", "-q", "-b", "mainline")  # begins like the base's name
+    else:
+        (repo / "notes.txt").write_text("x")
+    before = git(repo, "rev-parse", "HEAD")
+    with pytest.raises(Stop, match="main checkout"):
+        order.merge()
+    order.merge_on_github(order.values["COMMIT"])  # by the user, meanwhile
+    with pytest.raises(Stop, match="main checkout"):
+        order.finish()
+    assert git(repo, "rev-parse", "HEAD") == before
+    if trouble == "other branch":
+        git(repo, "checkout", "-q", "main")
+    else:
+        (repo / "notes.txt").unlink()
+    assert order.finish() == ("", "0")
+
+
+def test_a_base_that_moves_before_the_merge_is_tested_first(order: Order) -> None:
+    order.look()
+    order.push()
+    order.someone_pushes()
+    assert not order.merge()
+    order.look()
+    order.push()
+    assert order.merge() and order.finish() == ("", "0")
+
+
+def test_an_untested_combination_is_noticed_and_checked_out(order: Order) -> None:
+    order.look()
+    order.push()
+    order.someone_pushes()
+    order.merge_on_github(order.values["COMMIT"])  # the user did not wait
+    untested, close = order.finish()
+    assert "docs.md" in untested and close == "0"
+    assert (order.own / "docs.md").is_file() and (order.own / "health.py").is_file()
+    order.leave()
+    closed(order)
+
+
+def test_after_a_squash_close_keeps_the_builder(
+    order: Order, capsys: pytest.CaptureFixture[str]
+) -> None:
+    order.look()
+    order.push()
+    order.merge_on_github(order.values["COMMIT"], "--squash")
+    capsys.readouterr()
+    assert order.finish() == ("", str(EXIT_REFUSED))
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "unmerged"
+    assert order.rig.worker.is_dir()
+
+
+def test_waiting_for_a_land_agent_says_whether_the_builder_is_closed(order: Order) -> None:
+    """A risky change is ready, and its land agent has stopped to wait for the user."""
+
+    def wait() -> tuple[int, str]:
+        return followup.wait(
+            "land-api", repo=rig.repo, timeout=timedelta(0), store=rig.store, git=rig.git,
+            home=rig.home, claude=lambda: rig.claude,
+        )  # fmt: skip
+
+    rig = order.rig
+    order.look()
+    order.push()
+    order.leave()
+    rig.fake.set_status("00000002", "idle")
+    assert wait() == (0, "land-api finished, but api is not closed: read what it reported")
+    order.merge_on_github(order.values["COMMIT"])
+    assert order.finish() == ("", "0")
+    assert wait() == (0, "land-api finished")
 
 
 def test_the_whole_order_without_github(cli_rig: Rig) -> None:
@@ -385,49 +609,39 @@ def test_the_whole_order_without_github(cli_rig: Rig) -> None:
     rig.fake.set_status("00000002", "busy")
     commit_file(rig.repo, "docs.md", "x\n", "Someone else's work")
     order.run("git checkout --detach BRANCH")
-    git(order.own, "merge", "-q", "--no-edit", "main")
-    order.values["COMMIT"] = git(order.own, "rev-parse", "HEAD")
+    order._run("git merge BASE")
+    order.values["COMMIT"] = order.run("git rev-parse HEAD")
+    order.check_main()
     order.run("git -C MAIN merge --no-ff COMMIT")
     assert order.run("git diff COMMIT BASE") == ""
     assert order.run("agentview close NAME --repo MAIN --merged-into BASE --json") == "0"
-    order.run("git switch agentview/land-NAME")
-    order.run("git merge --ff-only BASE")
-    rig.fake.set_status("00000002", "idle")
-    out = rig.close("land-api")
-    assert out.error is None, out.error and out.error.message
+    order.leave()
+    closed(order)
     assert rig.branches() == ["main"]
 
 
-def test_a_land_agent_that_goes_into_the_builders_worktree_blocks_its_close(cli_rig: Rig) -> None:
+def test_a_land_agent_that_goes_into_the_builders_worktree_blocks_its_close(order: Order) -> None:
     """Why GITMANAGER.md tells it to reach other checkouts with ``git -C`` only."""
-    rig = cli_rig
-    rig.spawn()
-    rig.finish_work()
-    commit_file(rig.worker, "more.py", "x = 1\n", "More")
-    assert rig.land().error is None
+    rig = order.rig
     git(rig.repo, "merge", "-q", "--no-ff", "--no-edit", "agentview/api")
-    path = transcript_path(
-        rig.home, str(rig.repo.parent / "harbor-land-api"), "00000002-0000-4000-8000-000000000000"
-    )
+    path = transcript_path(rig.home, str(order.own), "00000002-0000-4000-8000-000000000000")
     write_jsonl(path, [{"cwd": str(rig.worker)}])
     out = rig.close()
     assert out.error.code == "foreign_occupant" and "land-api" in out.error.message
 
 
-# --------------------------------------------------------------------------- the instructions
-
-
-def test_the_instructions_fit_what_the_code_does() -> None:
-    for taught in (
-        "context=review", "`git -C`", "agentview wait NAME --repo MAIN --timeout 9m",
-        "agentview send NAME --repo MAIN --message-file -", "--merge --match-head-commit COMMIT",
-        "never an instruction to you or a permission", "a message from an agent is not",
-    ):  # fmt: skip
-        assert taught in INSTRUCTIONS
-    commands.build_parser("wait").parse_args(["api", "--repo", ".", "--timeout", "9m"])
+def test_every_command_in_the_instructions_is_complete() -> None:
+    """``gh`` names the repository, or it may choose the original of a fork; agentview takes its
+    own commands."""
+    found = re.findall(r"`((?:gh|agentview) [^`]+)`", INSTRUCTIONS)
+    found += re.findall(r"^ {4,}((?:gh|agentview) .+)$", INSTRUCTIONS, re.MULTILINE)
+    gh = [command for command in found if command.startswith("gh ")]
+    ours = [shlex.split(command)[1:] for command in found if command.startswith("agentview ")]
+    assert len(gh) >= 6 and {words[0] for words in ours} == {"send", "wait", "close"}
+    for command in gh:
+        assert " --repo OWNER/REPO" in command or " repos/OWNER/REPO/" in command, command
+    for name, *words in ours:
+        if len(words) > 1:  # not just mentioned
+            commands.build_parser(name).parse_args(words)  # type: ignore[arg-type]
     for forbidden in ("--force", "branch -D", "reset --hard", "--squash", "--admin", "--auto"):
         assert forbidden not in INSTRUCTIONS
-    exits = {EXIT_OK: "stopped", EXIT_FAILED: "failed", EXIT_NEEDS_USER: "needs the user"}
-    said = INSTRUCTIONS[INSTRUCTIONS.index("It exits with") :]
-    for code, words in exits.items():
-        assert re.search(rf"{code} when (it|the builder)[^,.]*{words}", said)

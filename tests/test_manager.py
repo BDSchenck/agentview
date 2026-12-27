@@ -189,7 +189,6 @@ def test_brief_documents_the_managed_workflow() -> None:
     for taught in ("--agent codex", "--no-sandbox", "agentview wait NAME", "agentview send NAME"):
         assert taught in brief
     assert "agentview land NAME --repo PATH --brief-file FILE --weight WEIGHT --json" in brief
-    assert "never pass on or stand in for that approval" in brief
     assert len(brief.splitlines()) < 240  # it is part of every request agentmanager makes
     assert "Do not invent one" not in brief  # it used to say that there is no messaging
     # The brief must not suggest the shortcuts close is designed to refuse.

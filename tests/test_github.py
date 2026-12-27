@@ -148,7 +148,7 @@ def test_only_the_changes_own_pull_request_counts() -> None:
         None, {}, fake.row(number=True), fake.row(url=None),
         fake.row(headRefOid="--output=x"), fork, fake.row(),
     ]  # fmt: skip
-    assert pull(fake).number == 12
+    assert (pull(fake).number, pull(fake).commit) == (12, commit_id(1))
     fake.rows = []
     assert pull(fake) is None
 
@@ -500,6 +500,17 @@ def test_a_repository_without_workflows_has_no_checks_to_wait_for(rig: Rig) -> N
     landing = Landing(rig)
     landing.says(OK)
     assert landing.api().pull_request.state == "ready_to_merge"
+
+
+def test_what_git_cannot_say_is_not_taken_for_good() -> None:
+    fake = FakeGitHub(on={commit_id(1): [OK]})
+    for silent in ("merge-base", "ls-tree"):
+
+        def git_says(cwd: Path, command: str, *args: str, silent: str = silent) -> bytes | None:
+            return None if command == silent else b""
+
+        known = PullRequestReader(lambda: [API], fake, git=git_says).read(NOW, wait=True)
+        assert known.pulls["api"].state == "in_review"
 
 
 def test_a_landing_is_not_mixed_up_with_another_repositorys(rig: Rig, tmp_path: Path) -> None:
