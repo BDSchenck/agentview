@@ -560,6 +560,33 @@ def test_close_keeps_the_worktree_if_it_changes_while_stopping(rig: Rig) -> None
     assert rig.worker.is_dir() and "agentview/api" in rig.branches()
 
 
+@pytest.mark.parametrize("late", ["ignored file", "commit", "visitor"])
+def test_close_looks_once_more_before_deleting_anything(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, late: str
+) -> None:
+    """What appears after Claude Code let go of the agent is still seen and kept."""
+    commit_file(rig.repo, ".gitignore", "notes.txt\n", "Ignore notes")
+    rig.spawn()
+    rig.finish_work()
+    remove = rig.claude.remove
+
+    def then_something_happens(job_id: str) -> None:
+        remove(job_id)
+        if late == "ignored file":
+            (rig.worker / "notes.txt").write_text("keep me\n")
+        elif late == "commit":
+            commit_file(rig.worker, "late.py", "x = 1\n", "One more thing")
+        else:
+            write_session(rig.home, "9.json", sessionId=OTHER, cwd=str(rig.worker), pid=os.getpid())
+
+    monkeypatch.setattr(rig.claude, "remove", then_something_happens)
+    out = rig.close()
+    assert out.error is not None and "during close" in out.error.message
+    assert rig.worker.is_dir() and "agentview/api" in rig.branches()
+    assert (rig.worker / "health.py").is_file()
+    assert not any("remove" in call for call in rig.git_calls)
+
+
 def test_close_reports_an_unconfirmed_stop(rig: Rig) -> None:
     rig.spawn()
     rig.finish_work()

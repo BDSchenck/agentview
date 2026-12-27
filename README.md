@@ -113,7 +113,7 @@ its worktree, and that everything is committed and merged. It never forces anyth
   only for work that you `land` ([privacy](docs/GUIDE.md#privacy)).
 - **Defensive.** Malformed or hostile session files are skipped, and escape sequences are stripped
   from everything displayed ([what it trusts](SECURITY.md)).
-- **Tested.** Over 900 tests on Windows, macOS and Linux, with real Git repositories and real
+- **Tested.** Over 800 tests on Windows, macOS and Linux, with real Git repositories and real
   pseudo-terminals, and strict typing throughout. The demo is no mock-up: it feeds the normal readers.
 
 ## More
