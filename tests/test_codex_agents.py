@@ -382,6 +382,21 @@ def test_waiting_that_fails_is_not_the_agent_failing(
     assert "claude agents" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("known", [True, False])
+def test_a_builders_running_codex_subagent_blocks_landing(
+    rig: CodexRig, monkeypatch: pytest.MonkeyPatch, known: bool
+) -> None:
+    rig.spawn()
+    rig.wait()
+    commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
+    places = (rig.worker,) if known else ()
+    monkeypatch.setattr(CodexReader, "occupants", lambda self, now: [Occupant(OTHER, places)])
+    out = rig.land(sessions=rig.sessions)
+    assert code(out) == "active_subagents" and OTHER in str(out.error)
+    monkeypatch.undo()
+    assert rig.land(sessions=rig.sessions).error is None
+
+
 def test_a_claude_session_in_the_worktree_blocks_close(rig: CodexRig) -> None:
     rig.spawn()
     rig.wait()

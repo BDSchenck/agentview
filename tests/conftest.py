@@ -282,6 +282,14 @@ def _no_real_claude_list(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_gh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test may ask GitHub anything."""
+    from agentview.sources import github
+
+    monkeypatch.setattr(github, "find_gh", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def history_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Tests must never write to the user's own history."""
     from agentview import history
@@ -301,3 +309,16 @@ def rig(git_env: None) -> Iterator[Rig]:
         yield Rig(root)
     finally:
         _remove_tree(root)
+
+
+@pytest.fixture
+def cli_rig(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
+    """The command line wired to the rig's fake claude."""
+    from agentview import commands, lifecycle
+
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(commands, "claude_home", lambda: rig.home)
+    monkeypatch.setattr(commands, "ManagedStore", lambda directory: rig.store)
+    monkeypatch.setattr(lifecycle, "ClaudeClient", lambda executable: rig.claude)
+    monkeypatch.delenv("AGENTVIEW_ASK_PERMISSIONS", raising=False)
+    return rig

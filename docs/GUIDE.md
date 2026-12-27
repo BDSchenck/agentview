@@ -2,7 +2,8 @@
 
 - [The readout](#the-readout): opening an agent, what the words mean, choosing what is shown
 - [agentmanager](#agentmanager): setup, working with it, permissions
-- [spawn and close](#spawn-and-close): model, longer tasks, what close checks, the log
+- [spawn, land and close](#spawn-land-and-close): model, longer tasks, pull requests, what close
+  checks, the log
 - [Codex agents](#codex-agents)
 - [Privacy](#privacy) and [limitations](#limitations)
 
@@ -29,7 +30,7 @@ agentmanager:
 
 | Header | Agents |
 |---|---|
-| `need you` | waiting for an answer or an approval |
+| `need you` | waiting for an answer or an approval, or built a risky change that waits for your OK |
 | `failed` | ended with an error |
 | `ready to review` | ended with committed, unmerged work |
 | `to check` | ended with uncommitted work, stopped, or ended with nothing to merge |
@@ -44,6 +45,9 @@ agentmanager:
   and opens like any other.
 - A stopped or failed agent also says when its worktree still holds unmerged commits or uncommitted
   work.
+- An agent whose work is being landed shows [where its pull request stands](#land) instead of `ready
+  to review`, and is counted only when it `needs your OK`. The agent `land-NAME` is counted like any
+  other.
 
 ### Choosing what is shown
 
@@ -72,22 +76,24 @@ claude.ai/code. Together they suit a machine that starts agentmanager by itself.
 You can hand agentmanager a whole piece of work and let it run:
 
 ```text
-Add rate limiting to the API and a settings page for it. Merge each part once its checks pass.
+Add rate limiting to the API and a settings page for it. Land each part once its checks pass.
 ```
 
+- **It writes a brief first**: your own words, what is not included, and examples that show when it is
+  done. It shows you that of normal work, and waits for your yes on anything risky.
 - **It splits the work** by the files each agent owns, starts independent parts together (about
   three or four at a time unless you ask for more) and lists what is queued. Work that depends on
   another part waits until that part is merged, so it asks you first unless, as here, your
-  request already allows the merge.
+  request already allows that.
 - **It talks to its agents** with Claude Code's own messaging tools. It is told when one
   goes idle, and can send corrections, follow-up work and results another agent needs. It does
   not answer questions or permission requests meant for you. If your Claude Code
   lacks these tools it says so and works without them.
-- **It checks before it reports.** It reads the agent's report, reviews the diff against the
-  task, runs the repository's checks in that worktree, and gets a second review for substantial
-  or risky changes. After about two rounds of corrections it gives you what remains.
-- **It asks before merging or closing** anything unless your request already says to, as
-  "merge all four into main and close the agents" does.
+- **It has finished work reviewed by someone else**, with [`agentview land`](#land), and then shows you
+  each example of the brief working. It reviews and merges by itself only if you ask for that.
+- **It asks before landing, merging or closing** anything unless your request already says to, as
+  "merge all four into main and close the agents" does, and before the first push to GitHub from a
+  repository.
 
 These are [instructions to a Claude Code session](../src/agentview/AGENTMANAGER.md), not guarantees.
 What `close` checks is enforced.
@@ -102,12 +108,12 @@ agentmanager and every agent it spawns, or to a single `agentview spawn`. Agents
 `needs you` until you open them and approve. Claude Code may ask
 you to accept bypass mode once interactively, and refuses it when running as root on Linux.
 
-## spawn and close
+## spawn, land and close
 
 `agentview spawn NAME` creates the branch `agentview/NAME` and the worktree `<repo>-NAME` beside the
 repository, and starts a background agent there. The main checkout must be on the `--base` branch:
-that is where the work is merged back, with ordinary Git. Both commands also take `--json` and print
-one JSON object, which is how agentmanager reads their results.
+that is where the work is merged back. All three commands also take `--json` and print one JSON object,
+which is how agentmanager reads their results.
 
 ### Choosing an agent's model and effort
 
@@ -133,6 +139,50 @@ agentview spawn api --repo . --base main --task-file - <<'END_TASK'
 Make `GET /health` return $VERSION. Add tests. Commit the finished work.
 END_TASK
 ```
+
+### Land
+
+```bash
+agentview land api --repo . --brief-file ~/api-brief.md --weight normal
+```
+
+hands the finished work of the agent `api` to a new Claude Code agent, `land-api`, in a worktree of its
+own. It has not seen the work being built. Its [instructions](../src/agentview/GITMANAGER.md) are to
+review the change against the brief, run the repository's checks, send the builder what is wrong, open a
+pull request, and once GitHub has merged it, update your main checkout and close the builder. Then
+`agentview close land-api --repo . --merged-into main` removes it too.
+
+- **The brief** is what you asked for and what shows that it is done, at most 8 KiB. Keep it outside
+  the repository, where it would count as an uncommitted file. agentview keeps a copy that only you can
+  read until `land-api` is closed.
+- **The weight** is what a mistake would cost: `tiny`, `normal` or `risky`. A risky change waits for
+  your OK: open `land-api` and say yes. Keep it open until `api` is closed. If you would rather merge it
+  on GitHub yourself, choose "Create a merge commit" and tell `land-api` (after a squash or rebase, `close`
+  refuses, because the agent's own commits are not in `main`).
+- **Land refuses** when the builder is still at work or needs you, has uncommitted work or nothing to
+  merge, is being landed already, or when the brief is missing or empty.
+- **You need** the [`gh`](https://cli.github.com) command, signed in. Everything happens in `origin`'s
+  repository, also when that is a fork. The agent acts as you there.
+- **GitHub is the gate.** The agent records its verdict as the commit status `review` and turns on
+  auto-merge. So the base branch needs a rule that requires your checks and `review`, on a branch that is
+  up to date, and the repository must allow auto-merge. With workflows but no such rule, the agent stops
+  and says so. Without workflows or rules, or without GitHub, it moves your main checkout forward to
+  exactly the commit it tested, and pushes that if there is an `origin`. agentview sets no rules itself.
+
+While `land-api` exists, the row of `api` shows what GitHub says about the newest commit of its pull
+request, read once a minute:
+
+| Row | Meaning |
+|---|---|
+| `in review` | anything else, such as: no verdict yet, checks that have not begun, a newer commit of `api`, a conflict, or a rule in the way |
+| `checks running`, `checks failed` | the repository's own checks |
+| `changes requested` | the `review` status failed |
+| `ready to merge` | everything passed, and GitHub would merge it |
+| `needs your OK` | everything else passed, and the change is risky: open `land-api` and say yes |
+
+An answer older than five minutes shows its age (`7m old: checks running`), and after an hour it goes.
+Before there is a pull request, or without a working `gh`, the row looks as usual; `--json` says why
+GitHub could not be read (`pull_request_error`).
 
 ### What close checks
 
@@ -163,7 +213,7 @@ Ask agentmanager, or run `agentview log --since 12h` (`30m`, `2d` and `1w` work 
 2026-01-15 10:52 closed: api in harbor merged at 9d03e7711
 ```
 
-It holds what `agentview spawn`, `send` and `close` did, not what the agents did. A command whose
+It holds what `agentview spawn`, `land`, `send` and `close` did, not what the agents did. A command whose
 arguments could not be read, or that was killed, leaves no entry. Agents of another Claude home
 (`CLAUDE_CONFIG_DIR`) have a history of their own. About a thousand to two thousand of the newest
 entries are kept. Delete `~/.agentview/history/` to clear it; nothing depends on it.
@@ -209,17 +259,22 @@ Other codes mean that it could not wait, for example 4 when no such agent is kno
 
 ## Privacy
 
-agentview uploads nothing, installs no hooks and changes no settings.
+agentview installs no hooks and changes no settings, and uses the network only for work that you land.
 
+- **`agentview land` is the one part that causes network use.** The agent it starts pushes the branch and
+  opens a pull request on GitHub, with your account; on a public repository everybody can read both, and
+  every commit behind them.
+  Until that agent is closed, the readout runs `gh pr list` for that branch, at most once a minute, or
+  once for a single snapshot. If you never use `land`, none of this happens.
 - **The readout only reads**: Claude Code's sessions and transcripts, `claude agents`, Codex's sessions,
   and Git with `--no-optional-locks`, so it never takes Git's index lock from a working agent
   ([what it reads, and how much](ARCHITECTURE.md)). Git itself still honours your repository
   configuration, as it does for `git status` (Git LFS filters, for example). That includes
   repositories agentview finds through an agent's working directory, not only the ones you name with
   `--root`.
-- **`spawn`, `send` and `close` change things on purpose**: worktrees and branches named
+- **`spawn`, `land`, `send` and `close` change things on purpose**: worktrees and branches named
   `agentview/<name>`, and the agents in them. Under `~/.agentview/` they keep a small record per agent
-  (names, ids and paths, never the task) and the [log](#what-happened-while-you-were-away) (the same,
+  (names, ids and paths, never the task), the brief of a change that is being landed, and the [log](#what-happened-while-you-were-away) (the same,
   plus times, commit ids and result codes), which only you can read.
 - **A Codex agent's output** can quote its task and files. That of its latest run is kept in
   `~/.agentview/codex/`, readable by you only, until the agent is closed; that of a launch that failed
@@ -247,10 +302,10 @@ you ask.
 - The branch graph is a schematic; the exact ahead/behind numbers are printed beside it. They compare
   a linked worktree with the main checkout's branch, and the main checkout with the trunk named beside
   the repository.
-- spawn and close manage only agents that spawn started, in the repository you name; they
+- land and close manage only agents that agentview started, in the repository you name; they
   never adopt other sessions. Close refuses rather than forcing anything, so cleaning up abandoned work
   is a manual job.
-- `spawn` and `close` need `claude` on `PATH` for Codex agents too, to see who is in a worktree.
+- `spawn`, `land` and `close` need `claude` on `PATH` for Codex agents too, to see who is in a worktree.
 - Agent-team teammates appear as subagents of their lead (tested in in-process mode; split-pane
   teammates are untested).
 - In a partial clone, Git older than 2.46 may fetch missing objects while agentview measures a

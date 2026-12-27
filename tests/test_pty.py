@@ -117,9 +117,9 @@ class Program:
     def close(self) -> None:
         try:
             os.killpg(self.leader.pid, signal.SIGKILL)  # the program is in its group
-        except ProcessLookupError:
-            pass
-        self.leader.wait()
+        except (ProcessLookupError, PermissionError):
+            pass  # all of it has ended; macOS says the second while nobody has waited for the leader
+        self.leader.wait(timeout=10)  # and if that is not why, this says so
         self.report.close()
         for fd in (self.control, self.master, self.slave):
             os.close(fd)
@@ -310,3 +310,38 @@ def test_a_job_started_in_the_background_neither_reads_nor_draws(run) -> None:
     program.says("taken True")
     program.ended()
     assert program.cooked
+
+
+@pytest.mark.parametrize("how", ["q", "SIGTERM", "SIGHUP"])
+def test_a_program_that_hangs_does_not_outlive_the_watch_screen(run, how: str) -> None:
+    program = run("""
+        from rich.console import Console
+        from agentview import cli
+        from agentview.sources.programs import output_of
+
+        HANG = "import os, time; open('/dev/tty', 'w').write(f'<child {os.getpid()}>'); time.sleep(60)"
+
+        def collect():
+            command = [sys.executable, "-c", HANG]
+            output_of(command, env=os.environ, timeout=60, limit=9, own_session=False)
+
+        sys.exit(cli.run_watch(Console(), collect, 1.0))
+    """)
+    program.says("<child ")
+    program.until(lambda: b">" in program.output.partition(b"<child ")[2], "no pid")
+    child = int(program.output.partition(b"<child ")[2].partition(b">")[0])
+    if how == "q":
+        os.write(program.master, b"q")
+    elif how == "SIGTERM":
+        os.kill(program.pid, signal.SIGTERM)
+    else:  # as the kernel does to everything in front when the terminal goes away
+        os.killpg(os.getpgid(program.pid), signal.SIGHUP)
+
+    def gone() -> bool:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    program.until(gone, "the child is still running")

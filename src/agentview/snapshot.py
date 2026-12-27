@@ -40,6 +40,7 @@ from agentview.model import (
 from agentview.paths import is_dir, is_within, normalize_path, sanitize_display
 from agentview.sources.codex import CodexReader, subagent_running
 from agentview.sources.git import GitReader, RepoState, in_linked_worktree
+from agentview.sources.github import Known, PullRequestReader
 from agentview.sources.jobs import BackgroundJob, JobReader
 from agentview.sources.sessions import SessionReader, pid_liveness, without_shared_jobs
 from agentview.sources.transcripts import TranscriptReader, modified_at
@@ -176,10 +177,12 @@ class SnapshotBuilder:
         jobs: JobReader | None = None,
         codex: CodexReader | None = None,
         codex_names: Callable[[], Mapping[str, str]] = dict,
+        pulls: PullRequestReader | None = None,
     ) -> None:
         """``jobs`` reads Claude Code's own list of background agents. Without it, only sessions
         in the registry are shown, and without outcomes. ``codex`` reads Codex sessions; those
-        in ``codex_names`` (session id -> name) are always listed, under that name."""
+        in ``codex_names`` (session id -> name) are always listed, under that name. ``pulls`` asks
+        GitHub about the changes that are being landed."""
         self.roots = tuple(roots)
         self.include_all = include_all
         self.local_tz = local_tz
@@ -189,6 +192,7 @@ class SnapshotBuilder:
         self.jobs = jobs
         self.codex = codex
         self.codex_names = codex_names
+        self.pulls = pulls
         self.usage = UsageLedger(local_tz=local_tz)
         self._topology: frozenset[tuple[str, str]] | None = None
         self._today_scan: tuple[float, date, dict[Path, str]] | None = None
@@ -202,17 +206,20 @@ class SnapshotBuilder:
         demo: bool = False,
         refresh_all: bool = False,
     ) -> Snapshot:
-        """A snapshot at ``now``."""
+        """A snapshot at ``now``. ``refresh_all`` is for a single one: it waits for what the watch
+        loop would show in a later frame."""
         records, notices = self.sessions.read()
         sessions, more = self._sessions(records, now)
         states, git_notices = self._measure(sessions, refresh_all)
         repos, places = _label_repos(states)
         worktrees = {wt.id: wt for repo in repos for wt in repo.worktrees}
         names = _agent_names(sessions)
+        github = self.pulls.read(now, wait=refresh_all) if self.pulls else Known({}, {}, ())
         agents: list[Agent] = []
         activity: list[Activity] = []
         for session in sessions:
             agent = self._agent(session, names[session.id], worktrees, places, now)
+            agent = _with_pull_request(agent, github)
             agents.append(agent)
             activity += _calls(session, agent, places)
         managers = {s.id for s in sessions if s.record.name == MANAGER_NAME}
@@ -229,7 +236,7 @@ class SnapshotBuilder:
             activity=tuple(activity[:MAX_ACTIVITY]),
             repos=_attach_agents(repos, agents),
             today=self._today(records, {s.id: s.summary.path for s in sessions}, now),
-            notices=tuple(dict.fromkeys((*notices, *more, *git_notices))),
+            notices=tuple(dict.fromkeys((*notices, *more, *git_notices, *github.notices))),
         )
 
     # ---------------------------------------------------------------- sessions
@@ -497,6 +504,18 @@ class SnapshotBuilder:
                     continue  # one unreadable entry never hides the rest
         self._today_scan = (clock, day, found)
         return found
+
+
+def _with_pull_request(agent: Agent, github: Known) -> Agent:
+    """Once the change is in the base here, what GitHub said before that no longer matters. While
+    the builder is changing something, what its pull request holds is not ready."""
+    if agent.outcome == "merged":
+        return agent
+    pull, problem = github.pulls.get(agent.id), github.problems.get(agent.id)
+    if pull is not None and pull.state in ("ready_to_merge", "needs_your_ok"):
+        if agent.status == "busy" or agent.outcome in ("working", "uncommitted_work"):
+            pull = replace(pull, state="in_review")
+    return replace(agent, pull_request=pull, pull_request_error=problem)
 
 
 def _entries(directory: Path) -> list[os.DirEntry[str]]:

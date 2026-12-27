@@ -1,5 +1,5 @@
-"""Command-line entry point: ``agentview``, ``agentview manager``, ``spawn``, ``send``, ``wait``,
-``close`` and ``log``."""
+"""Command-line entry point: ``agentview``, ``agentview manager``, ``spawn``, ``land``, ``send``,
+``wait``, ``close`` and ``log``."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from rich.text import Text
 from agentview import __version__
 from agentview.codex import open_command
 from agentview.errors import EXIT_INVALID, EXIT_OK
-from agentview.managed import ManagedStore, codex_names, managed_directory
+from agentview.managed import ManagedStore, changes_landing, codex_names, managed_directory
 from agentview.model import MANAGER_NAME, Agent, Snapshot, snapshot_to_dict
 from agentview.paths import (
     batch_file_unsafe,
@@ -38,6 +38,7 @@ from agentview.paths import (
 from agentview.render import render_layout, render_snapshot
 from agentview.snapshot import SnapshotBuilder
 from agentview.sources.codex import CodexReader
+from agentview.sources.github import PullRequestReader
 from agentview.sources.jobs import JobReader
 
 if TYPE_CHECKING:
@@ -67,8 +68,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Subcommands: 'agentview manager' starts the agentmanager companion session; "
             "'agentview spawn' and 'agentview close' start and close agents in worktrees of "
-            "their own; 'agentview send' gives a Codex agent more work; 'agentview wait' waits for "
-            "an agent; 'agentview log' shows what was done. Add --help to any of them."
+            "their own; 'agentview land' has another agent review finished work and take it through "
+            "a pull request; 'agentview send' gives a Codex agent more work; 'agentview wait' waits "
+            "for an agent; 'agentview log' shows what was done. Add --help to any of them."
         ),
     )
     mode = parser.add_mutually_exclusive_group()
@@ -530,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
         from agentview.manager import main as manager_main
 
         return manager_main(argv[1:])
-    if argv and argv[0] in ("spawn", "send", "close"):
+    if argv and argv[0] in ("spawn", "land", "send", "close"):
         from agentview.commands import main as command_main
 
         return command_main(cast("Command", argv[0]), argv[1:])
@@ -564,6 +566,7 @@ def main(argv: list[str] | None = None) -> int:
         jobs=JobReader(),
         codex=CodexReader(codex_home()),
         codex_names=lambda: codex_names(store),
+        pulls=PullRequestReader(lambda: changes_landing(store)),
     )
 
     def collect(refresh_all: bool) -> Snapshot:

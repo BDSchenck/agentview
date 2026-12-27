@@ -294,11 +294,25 @@ def test_close_refuses_whatever_is_not_known_to_be_idle(
     assert "stop" not in rig.fake.subcommands()
 
 
-@pytest.mark.parametrize("name", [".tox", ".venv", "node_modules", "sub/__pycache__"])
+def test_close_removes_the_caches_that_tests_leave(rig: Rig) -> None:
+    rig.spawn()
+    commit_file(rig.worker, ".gitignore", ".hypothesis/\n.pytest_cache/\n", "ignore caches")
+    git(rig.repo, "merge", "-q", "--no-ff", "--no-edit", "agentview/api")
+    for name in (".hypothesis/examples/0a1b", ".pytest_cache/v/cache", "sub/.hypothesis/x"):
+        (rig.worker / name).parent.mkdir(parents=True)
+        (rig.worker / name).write_text("x")
+    out = rig.close()
+    assert out.error is None, out.error and out.error.message
+    assert not rig.worker.exists()
+
+
+@pytest.mark.parametrize(
+    "name", [".tox", ".venv", "node_modules", ".hypothesis", "sub/__pycache__"]
+)
 def test_close_keeps_an_ignored_file_named_like_a_cache(rig: Rig, name: str) -> None:
     rig.spawn()
     rig.finish_work()
-    (rig.repo / ".gitignore").write_text(".tox\n.venv\nnode_modules\n__pycache__\n")
+    (rig.repo / ".gitignore").write_text(".tox\n.venv\nnode_modules\n.hypothesis\n__pycache__\n")
     git(rig.repo, "add", ".gitignore")
     git(rig.repo, "commit", "-q", "-m", "ignore caches")
     git(rig.worker, "merge", "-q", "--ff-only", "main")

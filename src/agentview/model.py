@@ -34,6 +34,16 @@ Outcome = Literal[
     "nothing_to_merge",
     "finished",
 ]
+Weight = Literal["tiny", "normal", "risky"]  # what a mistake in a change that is landed would cost
+# Where the pull request of such a change stands.
+PullState = Literal[
+    "in_review",  # none of the others, or it cannot be told
+    "checks_running",
+    "checks_failed",
+    "changes_requested",  # the commit status "review" failed
+    "ready_to_merge",
+    "needs_your_ok",  # ready, but risky: only the user may say so
+]
 Attention = Literal[
     "needs_you", "failed", "ready_to_review", "to_check", "working", "to_close", "rest"
 ]  # most urgent first
@@ -115,6 +125,23 @@ class Subagent:
     last_activity_at: datetime | None
 
 
+# "waiting": reviewed, and nothing blocks it, but it needs the user's yes.
+Verdict = Literal["failed", "passed", "waiting"]
+
+
+@dataclass(frozen=True, slots=True)
+class PullRequest:
+    """What GitHub said at ``read_at`` about an agent's change while ``agentview land`` has it."""
+
+    number: int
+    url: str
+    state: PullState
+    checks: Literal["running", "failed", "passed"] | None  # None: GitHub has none for ``commit``
+    review: Verdict | None  # the status "review" of ``commit``; None: not yet
+    commit: str  # the pull request's head
+    read_at: datetime
+
+
 @dataclass(frozen=True, slots=True)
 class Agent:
     """A Claude Code or Codex session, joined with its transcript and its worktree."""
@@ -148,6 +175,8 @@ class Agent:
     result: str | None = None  # first useful line of its closing message, in its own words
     # A busy agent's last sign of activity, its subagents' included. None: not busy, or unknown.
     quiet_since: datetime | None = None
+    pull_request: PullRequest | None = None  # only while its change is being landed
+    pull_request_error: str | None = None  # why the last question about it has no answer
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,14 +269,20 @@ class Snapshot:
     notices: tuple[str, ...]
 
 
+def asks_user(agent: Agent) -> bool:
+    """Whether the agent itself waits for an answer or an approval."""
+    return agent.status == "waiting" or agent.outcome == "needs_you"
+
+
 def attention(agent: Agent) -> Attention:
     """How urgently an agent wants the user, for the order of AGENTS and the header's counts."""
-    if agent.status == "waiting" or agent.outcome == "needs_you":
+    pull = agent.pull_request
+    if asks_user(agent) or (pull is not None and pull.state == "needs_your_ok"):
         return "needs_you"
     if agent.outcome == "failed":
         return "failed"
     if agent.outcome == "ready_to_review":
-        return "ready_to_review"
+        return "ready_to_review" if pull is None else "rest"  # its land agent has it now
     if agent.status == "busy" or agent.outcome == "working":
         return "working"
     if agent.outcome in ("stopped", "uncommitted_work", "no_changes", "nothing_to_merge"):

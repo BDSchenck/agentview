@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from agentview.managed import (
+    Landing,
     ManagedAgent,
     ManagedStore,
     RecordError,
@@ -34,8 +35,18 @@ def record(tmp_path: Path, name: str = "api", **changes) -> ManagedAgent:
 
 
 def test_names() -> None:
-    assert valid_name("api") and valid_name("docs-2")
-    for bad in ("API", "2fast", "agentmanager", "con", "lpt1", "a" * 33, "a_b", ""):
+    assert valid_name("api") and valid_name("docs-2") and valid_name("land-" + "a" * 32)
+    for bad in (
+        "API",
+        "2fast",
+        "agentmanager",
+        "con",
+        "lpt1",
+        "a" * 33,
+        "land-" + "a" * 33,
+        "a_b",
+        "",
+    ):
         assert not valid_name(bad)
 
 
@@ -80,6 +91,21 @@ def test_tampered_files_are_refused(tmp_path: Path) -> None:
     path.write_text("{not json")
     with pytest.raises(RecordError):
         store.read_all()
+
+
+def test_a_land_agents_record_says_whose_work_it_is(tmp_path: Path) -> None:
+    store = ManagedStore(tmp_path / "managed")
+    lander = record(tmp_path, "land-api", landing=Landing("api", "risky"))
+    store.save(lander)
+    assert store.read_all() == (lander,)
+    with pytest.raises(ValueError):
+        store.save(record(tmp_path, "land-api", landing=Landing("docs", "risky")))
+    path = next(store.directory.glob("*.json"))
+    good = json.loads(path.read_text())
+    for landing in ({"builder": "api", "weight": "big"}, {"builder": "api"}, "api", None):
+        path.write_text(json.dumps({**good, "landing": landing}))
+        with pytest.raises(RecordError):
+            store.read_all()
 
 
 def test_resolve_is_exact_and_per_repository(tmp_path: Path) -> None:

@@ -16,7 +16,8 @@ from agentview.model import Agent, attention, snapshot_to_dict
 from agentview.snapshot import SnapshotBuilder, job_outcome
 from agentview.sources import jobs as source
 from agentview.sources.git import in_linked_worktree
-from agentview.sources.jobs import JobReader, JobsError, fetch_jobs, parse_jobs
+from agentview.sources.jobs import JobReader, fetch_jobs, parse_jobs
+from agentview.sources.programs import ProgramError
 from conftest import (
     NOW,
     commit_file,
@@ -76,7 +77,7 @@ def test_unusable_rows_are_skipped_and_unknown_states_stay_unknown(tmp_path: Pat
 
 @pytest.mark.parametrize("data", [b"", b"\xff", b"{}", b"Usage: claude", b"[" * 100_000])
 def test_unexpected_output_is_an_error(data: bytes) -> None:
-    with pytest.raises(JobsError):
+    with pytest.raises(ProgramError):
         parse_jobs(data)
 
 
@@ -89,7 +90,7 @@ class Source:
     def __call__(self) -> bytes | None:
         self.calls += 1
         if self.error:
-            raise JobsError(self.error)
+            raise ProgramError(self.error)
         return json.dumps(self.rows).encode()
 
 
@@ -148,18 +149,18 @@ def test_the_command_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     script('echo "[\\"$*\\"]"')
     assert fetch_jobs() == b'["agents --json --all"]\n'
     script("exit 3")
-    with pytest.raises(JobsError, match="exit code 3"):
+    with pytest.raises(ProgramError, match="exit code 3"):
         fetch_jobs()
     monkeypatch.setattr(source, "MAX_LIST_BYTES", 3)
     script("echo too much")
-    with pytest.raises(JobsError, match="too large"):
+    with pytest.raises(ProgramError, match="too large"):
         fetch_jobs()
     monkeypatch.setattr(source, "JOBS_TIMEOUT", 0.2)
     script("sleep 5 & sleep 5")  # a grandchild holding the output open does not matter
-    with pytest.raises(JobsError, match="too long"):
+    with pytest.raises(ProgramError, match="too long"):
         fetch_jobs()
     fake.unlink()
-    with pytest.raises(JobsError, match="could not be run"):
+    with pytest.raises(ProgramError, match="could not be run"):
         fetch_jobs()
 
 

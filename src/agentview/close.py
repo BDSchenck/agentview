@@ -36,6 +36,7 @@ DISPOSABLE = frozenset(
     {
         "__pycache__",
         ".pytest_cache",
+        ".hypothesis",
         ".mypy_cache",
         ".ruff_cache",
         ".tox",

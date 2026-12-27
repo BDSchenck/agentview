@@ -3,10 +3,13 @@
 The readout is a read-only observer. It never writes to Claude Code's or Codex's files or to any
 repository, and it has no daemon. Every frame is one pass of *read → join → render*.
 
-`agentview spawn`, `send` and `close` form a separate control path (see
-[Spawn and close](#spawn-and-close)). They change things only through Claude Code's own
+`agentview spawn`, `land`, `send` and `close` form a separate control path (see
+[Spawn, land and close](#spawn-land-and-close)). They change things only through Claude Code's own
 background-agent commands, `codex exec` and plain, unforced Git operations, and the readout never
 calls them.
+
+Nothing here uses the network until `agentview land` is used. Then the agent it starts does, and the
+readout asks GitHub about [that agent's pull request](#pull-requests).
 
 ```mermaid
 flowchart LR
@@ -16,6 +19,7 @@ flowchart LR
   Jobs[claude agents --json --all] --> Builder
   Codex[Codex rollouts and locks] --> Builder
   Git[read-only git queries] --> Builder
+  GitHub[gh pr list, only while landing] --> Builder
   Builder --> Snapshot[(immutable Snapshot)]
   Snapshot --> Render[Rich renderer]
   Snapshot --> JSON[--json]
@@ -35,6 +39,8 @@ flowchart LR
 | `sources/codex.py` | Codex CLI sessions and which of them are running. |
 | `sources/usage.py` | TODAY's totals. |
 | `sources/git.py` | Repositories and worktrees and their state, with TTL caches. |
+| `sources/github.py` | Where the pull requests of changes being landed stand, by `gh`. |
+| `sources/programs.py` | Asking `claude` or `gh` for a list: time limit, bounded output. |
 | **Showing** | |
 | `model.py` | The frozen dataclasses of a snapshot, and its JSON. |
 | `snapshot.py` | Joins everything the readers found into one snapshot. |
@@ -43,15 +49,16 @@ flowchart LR
 | `cli.py` | The options, the watch loop and the live demo. |
 | `demo/` | The synthetic world, its 26-second timeline and agentmanager's pane. |
 | **Doing** | |
-| `commands.py` | The command lines of `spawn`, `send`, `wait` and `close`: arguments, output and history. |
-| `spawn.py`, `close.py`, `followup.py` | Their steps, in order (`followup.py`: `send` and `wait`). |
+| `commands.py` | The command lines of `spawn`, `land`, `send`, `wait` and `close`: arguments, output and history. |
+| `spawn.py`, `land.py`, `close.py`, `followup.py` | Their steps, in order (`followup.py`: `send` and `wait`). |
 | `lifecycle.py` | What these commands share: their result and its JSON, refusals, finding a record or a CLI. |
 | `occupancy.py` | Who is in a worktree, by every account there is. |
 | `claude.py`, `codex.py` | The adapters for `claude --bg`, `agents`, `stop` and `rm`, and for `codex exec`. |
 | `git_control.py` | Fresh, uncached Git checks and the only Git changes. |
 | `managed.py` | One small record per spawned agent, and the lifecycle lock. |
-| `history.py` | The history of spawn, send and close, and `agentview log`. |
+| `history.py` | The history of spawn, land, send and close, and `agentview log`. |
 | `manager.py` | The `agentview manager` launcher. |
+| `AGENTMANAGER.md`, `GITMANAGER.md` | The instructions of agentmanager, and of the agents that `land` starts. |
 | `errors.py`, `paths.py` | Exit codes; paths and making other programs' text safe. |
 
 ## Sessions
@@ -69,7 +76,8 @@ with another start time. By default agentview shows live sessions of kind
 AGENTS is ordered by what wants the user: agentmanager, needs you, failed, ready to review, to check
 (ended with uncommitted work, stopped, or nothing to merge), working, to close (merged), then the rest.
 The header starts with the same counts (`attention()` in `model.py` decides both), except that
-agentmanager is not counted as working.
+agentmanager is not counted as working. An agent whose pull request `needs your OK` is under needs
+you; one with any other pull request is not under ready to review, because its land agent has it.
 
 Status mapping: `waiting` → **needs you**; `idle` → *idle Nm*; `busy` → the phrase inferred
 from the transcript (or *working*).
@@ -233,6 +241,44 @@ worktrees per frame, oldest first. Collection runs on a worker thread, so the sc
 responsive even when Git is slow; each command is bounded by its own timeout, not by a budget
 for the whole frame.
 
+## Pull requests
+
+`sources/github.py` looks only at changes that have a land agent, which the records say (see
+[Land](#land)): the builder's branch, base and weight. For each it runs
+
+```text
+gh pr list --repo <host/owner/name of origin> --state open --head <branch> --base <base>
+  --json number,url,headRefOid,isCrossRepository,mergeStateStatus,statusCheckRollup
+```
+
+The repository is named because gh would choose the original in a clone of a fork; an SSH alias for
+GitHub's host is not resolved. It is one small question per branch, because a busy repository's whole list
+with its checks takes GitHub ten seconds or fails. A repository is asked at most once a minute, in a
+thread of its own with a 10-second limit per question, so the watch loop never waits. One-shot and
+`--json` wait up to 3 seconds. A gh that is still running when agentview ends is ended with it; only
+SIGKILL, or a SIGTERM to a single snapshot, can leave one behind. A pull request from a fork is ignored:
+anybody can give its branch the same name.
+
+| `state` | The first that applies |
+|---|---|
+| `in_review` | the pull request's head is not the tip of the builder's branch with nothing but merges on top, or Git here cannot tell |
+| `changes_requested` | the commit status `review` failed |
+| `checks_failed` | any other status or check run failed, was cancelled or timed out |
+| `checks_running` | any has not ended, or ended in a way this version does not know |
+| `ready_to_merge` | `review` succeeded, a check has passed, `mergeStateStatus` is `CLEAN` or `HAS_HOOKS`, and the builder is neither at work nor has uncommitted work |
+| `needs_your_ok` | the same, but `review` is pending: the land agent has judged the change and waits for the user's yes. `BLOCKED` and `UNSTABLE` count too, since the pending review causes them |
+| `in_review` | anything else |
+
+Of several runs of a check, by workflow and name, only the newest counts, and a skipped one does not. GitHub lists the statuses of
+the pull request's head commit only, so a verdict on an earlier commit is gone after a push. When `review`
+is the only status, the checks may not have begun: that is ready only if the head commit has nothing in
+`.github/workflows`. A repository whose workflows never run on pull requests therefore stays `in_review`.
+
+When a question fails, or has no answer yet, `pull_request_error` says so in `--json`. The last answer
+stays for an hour, with a notice, and from five minutes on the row shows its age. Without an earlier answer
+the readout shows nothing. Once the builder's work is in the base here (`merged`), what GitHub said before
+is dropped.
+
 ## Joining
 
 An agent belongs to the worktree with the longest path that contains its cwd. Paths are
@@ -268,7 +314,8 @@ Snapshot  schema_version, generated_at, demo, agents[], activity[], repos[], tod
 Agent     id, pid (null once its process has ended), name, color, kind, liveness, status,
           status_text, status_since, waiting_for, cwd, repo_id, worktree_id, latest_prompt, latest_prompt_at, last_activity_at,
           started_at, subagents[], context_tokens, provider, job_id, job_state, outcome,
-          outcome_text, task, result, quiet_since
+          outcome_text, task, result, quiet_since,
+          pull_request{number, url, state, checks, review, commit, read_at}, pull_request_error
 Subagent  id, parent_session_id, name, description, agent_type, spawn_depth, cwd, worktree_id,
           status_text, last_activity_at
 Activity  id, session_id, subagent_id, timestamp, agent_name, agent_color, tool, target,
@@ -284,9 +331,13 @@ Today     local_date, agents, tool_calls, tokens_in, tokens_out
 For background agents, `job_state` is Claude Code's own `working`, `blocked`, `done`, `failed` or `stopped`; `outcome` is
 `working`, `needs_you`, `failed`, `stopped` or one of those [above](#background-agents), and
 `outcome_text` says it in words. `result` is set only when the agent is not working. An ended agent
-that is still listed has `status` and `liveness` `dead`; read `outcome` to see how it ended. All of
-these, and a worktree's `unmerged` and `merged`, are `null` when they do not apply or are not known. `color` is one of the eight
-Claude Code colour names. `activity` holds at most the newest 100 calls; with `--brief` the key is
+that is still listed has `status` and `liveness` `dead`; read `outcome` to see how it ended.
+`pull_request` is set on the builder of a change that is being landed: `state` is one of those
+[above](#pull-requests), `checks` is `running`, `failed` or `passed`, `review` is `failed`, `passed` or `waiting`,
+`commit` is the head they are about and `read_at` when GitHub was asked. `pull_request_error` says why the
+last question has no answer; when both are `null`, there is no open pull request. All of these, and a worktree's
+`unmerged` and `merged`, are `null` when they do not apply or are not known. `color` is one of the
+eight Claude Code colour names. `activity` holds at most the newest 100 calls; with `--brief` the key is
 absent and everything else is the same.
 
 `repos[].trunk` names what the main checkout's `ahead` and `behind` count against. A linked
@@ -322,20 +373,21 @@ With `--with-manager` the screen is split 50/50: `demo/manager_pane.py` reads ag
 transcript back and draws it in the style of the Claude Code CLI, beside the normal readout. Nothing
 runs Claude Code.
 
-## Spawn and close
+## Spawn, land and close
 
 The control path never signals an agent that is at work (a Codex launch that fails or is interrupted
 before spawn has reported it is ended), and never uses `--force`, `-D`, `reset`, `clean` or Claude
 Code's discard flags. A `git` or `claude` command agentview started itself that exceeds its timeout is
-ended by Python, and the step is reported as unconfirmed. The lifecycle lock lets one spawn, send or
-close run at a time per Claude home; another one, such as an agent's parallel tool call, waits up to
+ended by Python, and the step is reported as unconfirmed. The lifecycle lock lets one spawn, land, send
+or close run at a time per Claude home; another one, such as an agent's parallel tool call, waits up to
 two minutes for its turn.
 
 ### Spawn
 
 Before it makes anything, spawn checks
 
-- the arguments: the name (`[a-z][a-z0-9-]{0,31}`, not `agentmanager` or a Windows device name), the
+- the arguments: the name (`[a-z][a-z0-9-]{0,31}`, which may follow `land-`; not `agentmanager` or a
+  Windows device name), the
   task (not empty, no NUL, not starting with `-`, at most 8 KiB), `--model` (at most 200 characters from
   `A-Za-z0-9._:/@[]-`, starting with a letter or digit, so never an option or anything cmd.exe
   interprets) and `--effort` (one of the CLI's levels);
@@ -359,6 +411,34 @@ progress) with nobody in it, and Claude Code must list no job that is new since 
 has the agent's name, a folder in the worktree or no known folder. Any doubt keeps all of it, and a
 removal that fails half way is reported. A launch that timed out, was ended by a signal, or announced
 a job in any form is unconfirmed: it is never undone. Spawn never launches twice.
+
+### Land
+
+`land NAME` starts the Claude Code agent `land-NAME` through spawn, from the tip of the builder's base, so
+everything above applies. First it requires that
+
+- the brief is not empty (and like a task at most 8 KiB of UTF-8);
+- the builder has a record, is not a land agent, and there is no agent `land-NAME` yet;
+- it has stopped working and does not need the user, by the same reading as `wait`, and has no
+  unfinished subagents, nor any other Codex session in its worktree. One that failed or was stopped can be landed: the review judges what is there;
+- its worktree is on its branch and holds nothing uncommitted, including files whose changes
+  `git status` hides, and the branch has a commit that the base does not have.
+
+The task is one line: read `GITMANAGER.md`, and the weight, brief, builder and its kind, branch, commit,
+base and main checkout. The instructions are a file to read because `claude --help` does not say that
+`--bg` passes `--append-system-prompt-file` on. The brief is saved with mode 0600 beside the record and
+deleted with it. The record has one more key, `landing{builder, weight}`.
+
+agentview does no more than that. It records no verdict and merges nothing: the review is a commit status
+on GitHub, set by the agent, and GitHub merges (auto-merge) when its rules are met. A main checkout only
+moves by `--ff-only --no-overwrite-ignore`: a real merge would replace ignored files in its way without a
+word, whatever that option says. The instructions fit what close checks: it works on a detached checkout in
+its own worktree, so the builder can be closed meanwhile, and returns to its own branch before it stops,
+since close refuses a worktree that is on anything else. `tests/test_land.py` runs those commands, as
+they stand in `GITMANAGER.md`, against real repositories.
+
+A land agent also stops when a risky change waits for the user. Its work is done once it has closed the
+builder, so until then `agentview wait land-NAME` adds that the builder is not closed.
 
 ### Close
 
@@ -432,7 +512,7 @@ the process, the lock and the session file (Codex). It takes no lock and leaves 
 
 ### Results
 
-With `--json`, spawn, send and close print one object:
+With `--json`, spawn, land, send and close print one object:
 
 ```text
 schema_version, command, ok,
@@ -440,7 +520,8 @@ agent{provider, session_id, job_id, name, repo, worktree, branch, base},
 completed[], remaining[], attach_command, error{code, message, hint}
 ```
 
-For a Codex agent, `agent` also has `sandbox`, `pid` and `run_directory`. A spawn given `--model` or
+For a Codex agent, `agent` also has `sandbox`, `pid` and `run_directory`, and for a land agent `landing`.
+A spawn or land given `--model` or
 `--effort` also has `model` or `effort`, as requested; without the option the key is absent. They are
 not kept in the agent's record.
 
@@ -454,7 +535,7 @@ location in it is re-derived and checked against Git before use.
 
 ### History
 
-Every spawn, send and close whose arguments could be parsed appends one JSON line to
+Every spawn, land, send and close whose arguments could be parsed appends one JSON line to
 `~/.agentview/history/<digest of the Claude home>.jsonl` when it ends:
 
 ```text
@@ -462,8 +543,8 @@ schema_version, time, command, result (done, refused or failed), code, name, rep
 session_id, job_id, commit, completed[]
 ```
 
-`commit` is what a spawned branch started from, or the tip of the branch that close checked. Fields
-are `null` when not known by then. Error messages are left out, and a name or repository is kept only
+`commit` is what a spawned branch started from, the commit to land, or the tip of the branch that close
+checked. Fields are `null` when not known by then. Error messages are left out, and a name or repository is kept only
 if it is a valid name or an existing path, because a misquoted command can put its task anywhere.
 The folder has mode 0700 and the files 0600. At 512 KiB the file becomes `.jsonl.1`, replacing the
 one before. Writers take an operating-system lock for up to a second; without it they still append,

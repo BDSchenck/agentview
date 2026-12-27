@@ -1,4 +1,4 @@
-"""The command lines of ``agentview spawn``, ``send``, ``wait`` and ``close``.
+"""The command lines of ``agentview spawn``, ``land``, ``send``, ``wait`` and ``close``.
 
 All but ``wait`` take ``--json`` and then print exactly one JSON object, and leave an entry in the
 history that ``agentview log`` shows.
@@ -12,7 +12,7 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Literal, NoReturn, get_args
 
 from agentview import history
 from agentview.claude import EFFORT_LEVELS, MAX_TASK_BYTES
@@ -30,6 +30,7 @@ from agentview.errors import (
 from agentview.followup import send, wait
 from agentview.git_control import GitControl
 from agentview.history import Event, parse_since
+from agentview.land import BRIEF_HINT, land
 from agentview.lifecycle import Command, Outcome, find_claude, find_codex, invalid, record_error
 from agentview.managed import (
     ManagedStore,
@@ -39,6 +40,7 @@ from agentview.managed import (
     worker_branch,
 )
 from agentview.manager import ASK_PERMISSIONS_ENV
+from agentview.model import Weight
 from agentview.paths import claude_home, exists, sanitize_display
 from agentview.sources.sessions import UUID
 from agentview.spawn import spawn
@@ -82,12 +84,37 @@ def _spawn(args: argparse.Namespace) -> Outcome:
         claude=claude,
         git=GitControl(),
         home=claude_home(),
-        # A manager started with --ask-permissions makes its workers ask as well.
-        ask_permissions=args.ask_permissions or os.environ.get(ASK_PERMISSIONS_ENV) == "1",
+        ask_permissions=args.ask_permissions or _manager_asks(),
         model=args.model,
         effort=args.effort,
         codex=find_codex() if for_codex else None,
         sandbox=not args.no_sandbox,
+    )
+
+
+def _manager_asks() -> bool:
+    """A manager started with --ask-permissions makes its workers ask as well."""
+    return os.environ.get(ASK_PERMISSIONS_ENV) == "1"
+
+
+def _land(args: argparse.Namespace) -> Outcome:
+    try:
+        brief = read_text(args.brief_file, "brief")
+    except CommandError as exc:
+        exc.hint = BRIEF_HINT
+        raise
+    return land(
+        args.name,
+        repo=args.repo,
+        brief=brief,
+        weight=args.weight,
+        store=_store(),
+        claude=find_claude(hint=INSTALL),
+        git=GitControl(),
+        home=claude_home(),
+        ask_permissions=_manager_asks(),
+        model=args.model,
+        effort=args.effort,
     )
 
 
@@ -110,7 +137,7 @@ def _close(args: argparse.Namespace) -> Outcome:
     )
 
 
-_RUN = {"spawn": _spawn, "send": _send, "close": _close}
+_RUN = {"spawn": _spawn, "land": _land, "send": _send, "close": _close}
 
 
 def _store() -> ManagedStore:
@@ -153,6 +180,8 @@ class Parser(argparse.ArgumentParser):
 
 _DESCRIPTIONS = {
     "spawn": "Start a background agent in a new worktree of its own.",
+    "land": "Start a Claude Code agent, land-NAME, that reviews an agent's finished work and takes it "
+    "through a pull request on GitHub. This uses the network, through git and gh.",
     "send": "Give a Codex agent started by agentview spawn its next message.",
     "wait": "Wait until an agent started by agentview spawn stops working or needs you. "
     f"Exit codes: {EXIT_OK} finished, {EXIT_FAILED} failed or stopped, {EXIT_NEEDS_USER} "
@@ -178,6 +207,20 @@ def build_parser(command: Command | Literal["wait"]) -> Parser:
     parser.add_argument("--repo", required=True, type=Path, help="the repository")
     if command == "spawn":
         _add_spawn_options(parser)
+    elif command == "land":
+        parser.add_argument(
+            "--brief-file",
+            required=True,
+            metavar="PATH",
+            help="what was asked for and what shows that it is done (-: standard input)",
+        )
+        parser.add_argument(
+            "--weight",
+            required=True,
+            choices=get_args(Weight),
+            help="what a mistake would cost; a risky change is merged only by you or with your OK",
+        )
+        _add_model_options(parser)
     elif command == "send":
         text = parser.add_mutually_exclusive_group(required=True)
         text.add_argument("--message", help="what to tell it")
@@ -212,15 +255,7 @@ def _add_spawn_options(parser: Parser) -> None:
         metavar="PATH",
         help="read the task from a UTF-8 file instead, exactly as written (-: standard input)",
     )
-    parser.add_argument(
-        "--model", metavar="NAME", help="the agent's model (default: its CLI's own choice)"
-    )
-    parser.add_argument(
-        "--effort",
-        metavar="LEVEL",
-        help=f"{', '.join(EFFORT_LEVELS)}; Codex also takes none, minimal and ultra "
-        "(default: its CLI's own choice)",
-    )
+    _add_model_options(parser, "; Codex also takes none, minimal and ultra")
     parser.add_argument(
         "--ask-permissions",
         action="store_true",
@@ -233,8 +268,16 @@ def _add_spawn_options(parser: Parser) -> None:
     )
 
 
+def _add_model_options(parser: Parser, more: str = "") -> None:
+    default = "(default: its CLI's own choice)"
+    parser.add_argument("--model", metavar="NAME", help=f"the agent's model {default}")
+    parser.add_argument(
+        "--effort", metavar="LEVEL", help=f"{', '.join(EFFORT_LEVELS)}{more} {default}"
+    )
+
+
 def read_text(source: str, what: str) -> str:
-    """The task or message in the file ``source`` (``-``: standard input), byte for byte."""
+    """The task, message or brief in the file ``source`` (``-``: standard input), byte for byte."""
     code = f"invalid_{what}"
     where = "standard input" if source == "-" else source
     limit = MAX_TASK_BYTES + 1  # enough to see that it is too long, however long it is
@@ -301,7 +344,7 @@ def report(outcome: Outcome, as_json: bool) -> None:
         _print_error(outcome.command, error)
         if outcome.completed:
             print(f"  Done before stopping: {', '.join(outcome.completed)}.", file=sys.stderr)
-    elif agent is not None and outcome.command == "spawn":
+    elif agent is not None and outcome.command in ("spawn", "land"):
         where = sanitize_display(str(agent.worktree))
         print(f"Started {agent.name} in {where} on {agent.branch}.")
         if agent.codex is not None:

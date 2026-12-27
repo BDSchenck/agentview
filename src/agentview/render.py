@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from rich.cells import cell_len
@@ -28,9 +28,12 @@ from agentview.model import (
     Activity,
     Agent,
     Outcome,
+    PullRequest,
+    PullState,
     Repo,
     Snapshot,
     Worktree,
+    asks_user,
     attention,
 )
 from agentview.paths import sanitize_display as _safe
@@ -62,6 +65,23 @@ OUTCOME_STYLES: dict[Outcome, str] = {
     "ready_to_review": "bold green",
     "uncommitted_work": "yellow",
 }
+
+OWN_TROUBLE: tuple[Outcome, ...] = ("working", "failed", "stopped", "uncommitted_work")
+PULL_TEXT: dict[PullState, str] = {
+    "in_review": "in review",
+    "checks_running": "checks running",
+    "checks_failed": "checks failed",
+    "changes_requested": "changes requested",
+    "ready_to_merge": "ready to merge",
+    "needs_your_ok": "needs your OK",
+}
+PULL_STYLES: dict[PullState, str] = {
+    "checks_failed": "red",
+    "changes_requested": "yellow",
+    "ready_to_merge": "green",
+    "needs_your_ok": WARN,
+}
+OLD_AFTER = timedelta(minutes=5)  # GitHub is asked every minute: an older answer shows its age
 
 
 @dataclass(frozen=True)
@@ -325,6 +345,12 @@ class _Renderer:
 
     def _status(self, agent: Agent) -> Text:
         text = _safe(agent.status_text)
+        pull = agent.pull_request
+        if pull is not None and not asks_user(agent):
+            # What the agent itself does or left behind comes first; its details tell the rest.
+            own = agent.status == "busy" or agent.outcome in OWN_TROUBLE
+            if pull.state == "needs_your_ok" or not own:
+                return self._pull_words(pull)
         if agent.outcome and agent.outcome_text and agent.status not in ("busy", "waiting"):
             words = "between steps" if agent.outcome == "working" else _safe(agent.outcome_text)
             style = OUTCOME_STYLES.get(agent.outcome, DIM)
@@ -347,6 +373,12 @@ class _Renderer:
             beside = Text.assemble(text, (" · ", DIM), quiet)
             return beside if beside.cell_len <= self.layout.status else quiet
         return Text(text)
+
+    def _pull_words(self, pull: PullRequest) -> Text:
+        words = PULL_TEXT[pull.state]
+        if self.now - pull.read_at > OLD_AFTER:  # first, so that no column cuts it off
+            words = f"{format_age(pull.read_at, self.now)} old: {words}"
+        return Text(words, style=PULL_STYLES.get(pull.state, ""))
 
     def _with_age(self, words: str, since: datetime | None) -> str:
         """``words`` and how long ago that began, if it is known and there is room."""
@@ -378,9 +410,16 @@ class _Renderer:
         """What an agent was asked, what it is asking and what it reported, a line each;
         ``brief`` keeps only the most useful line."""
         lines: list[Text] = []
-        wants = attention(agent) == "needs_you"
-        question = agent.waiting_for or (agent.result if wants else None)
-        if wants and question:
+        wants, asks, pull = attention(agent) == "needs_you", asks_user(agent), agent.pull_request
+        if pull is not None and (not brief or (wants and not asks)):  # briefly, the status says it
+            link = Text.assemble(
+                f"  #{pull.number} ", self._pull_words(pull), f" · {_safe(pull.url)}"
+            )
+            if brief:
+                return [link]
+            lines.append(link)
+        question = agent.waiting_for or agent.result
+        if asks and question:
             lines.append(Text("  ? " + _safe(question), style="yellow"))
         elif agent.result:  # its own words, not a verdict on them
             lines.append(Text("  reported: " + _safe(agent.result)))

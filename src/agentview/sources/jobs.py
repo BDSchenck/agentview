@@ -11,11 +11,7 @@ because ``close`` acts on it, this reader only informs a display and skips rows 
 
 from __future__ import annotations
 
-import json
-import os
 import shutil
-import subprocess
-import tempfile
 import time
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
@@ -24,7 +20,8 @@ from typing import Any, get_args
 
 from agentview.claude import claude_environment
 from agentview.model import JobState
-from agentview.paths import absolute_path, batch_file_unsafe
+from agentview.paths import absolute_path
+from agentview.sources.programs import ProgramError, json_list, output_of
 from agentview.sources.sessions import JOB_ID, MAX_PID, SESSION_ID, ms_to_datetime, optional_str
 
 JOBS_TTL = 4.0
@@ -34,10 +31,6 @@ KEEP_LAST = 30.0  # how long the last good list stands in for one that failed
 JOBS_TIMEOUT = 3.0
 MAX_LIST_BYTES = 4 * 1024 * 1024
 _STATES: dict[str, JobState] = {state: state for state in get_args(JobState)}
-
-
-class JobsError(Exception):
-    """The list could not be read. The message is safe to show."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,45 +61,13 @@ def fetch_jobs() -> bytes | None:
     if found is None:
         return None
     command = [found, "agents", "--json", "--all"]
-    if batch_file_unsafe(command):
-        raise JobsError("claude resolves to a batch file with an unsafe path")
-    try:
-        # A file, not a pipe: on Windows a timed-out batch file's child could keep a pipe open,
-        # and waiting for it to close would have no limit.
-        with tempfile.TemporaryFile() as output:
-            result = subprocess.run(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=subprocess.DEVNULL,
-                env=claude_environment(),
-                timeout=JOBS_TIMEOUT,
-                check=False,
-                start_new_session=os.name != "nt",  # it never touches the readout's terminal
-            )
-            output.seek(0)
-            data = output.read(MAX_LIST_BYTES + 1)
-    except subprocess.TimeoutExpired as exc:
-        raise JobsError("it took too long") from exc
-    except (OSError, ValueError) as exc:
-        raise JobsError("it could not be run") from exc
-    if result.returncode != 0:
-        raise JobsError(f"it ended with exit code {result.returncode}")
-    if len(data) > MAX_LIST_BYTES:
-        raise JobsError("its output is too large")
-    return data
+    return output_of(command, env=claude_environment(), timeout=JOBS_TIMEOUT, limit=MAX_LIST_BYTES)
 
 
 def parse_jobs(data: bytes) -> tuple[BackgroundJob, ...]:
     """The usable background rows; interactive ones are read from the registry instead."""
-    try:
-        rows = json.loads(data.decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        raise JobsError("its output is not JSON") from exc
-    if not isinstance(rows, list):
-        raise JobsError("its output is not a list")
     jobs: dict[str, BackgroundJob] = {}
-    for row in rows:
+    for row in json_list(data):
         job = _parse_row(row)
         if job is not None:
             jobs.setdefault(job.session_id, job)
@@ -186,7 +147,7 @@ class JobReader:
         try:
             data = self._fetch()
             jobs = parse_jobs(data) if data is not None else ()
-        except JobsError as error:
+        except ProgramError as error:
             self._failed = True
             self._notices = (
                 f"`claude agents` could not be read ({error}); outcomes may be missing",
