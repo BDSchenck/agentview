@@ -82,7 +82,7 @@ agentview --demo          # the synthetic demo above; no Claude Code needed
 agentview --demo --with-manager   # as in the animation: agentmanager's session beside it
 agentview --json          # the whole snapshot as JSON, for scripts and agents
 agentview --json --brief  # the same without recent tool calls, which are most of it
-agentview log --since 12h # what spawn and close did, including refusals
+agentview log --since 12h # what spawn, send and close did, including refusals
 agentview --root ~/code   # also show repositories under ~/code with no agent in them
 agentview --all           # also show other session kinds and ended sessions
 ```
@@ -114,6 +114,9 @@ This starts a Claude Code session named **agentmanager** with the readout beside
 2. **It checks what comes back.** It reviews the diff against the task and runs the repository's
    checks before telling you the work is ready
    ([how it works with agents](docs/GUIDE.md#working-with-agentmanager)).
+
+   With `--agent codex` a task goes to the OpenAI Codex CLI instead, in its own sandbox
+   ([Codex agents](docs/GUIDE.md#codex-agents), Linux only).
 
 3. **You ask it to wrap up.** It merges each agent's work with ordinary Git, runs the
    tests, and closes the agent, removing its worktree and branch:

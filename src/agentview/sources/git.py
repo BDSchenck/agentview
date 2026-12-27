@@ -202,9 +202,10 @@ def parse_shortstat(text: str) -> tuple[int, int]:
     return (int(added.group(1)) if added else 0, int(deleted.group(1)) if deleted else 0)
 
 
-def in_linked_worktree(path: Path) -> bool:
+def in_linked_worktree(path: Path, *, by: datetime | None = None) -> bool:
     """Is this existing folder inside a linked worktree (``git worktree add``)? Answered from its
-    ``.git`` file, without running Git."""
+    ``.git`` file, without running Git. With ``by``, only one that was made by then: a worktree can be
+    removed and another made in its place."""
     if not is_dir(path):
         return False
     for folder in (path, *path.parents):
@@ -216,11 +217,12 @@ def in_linked_worktree(path: Path) -> bool:
         try:
             with marker.open("rb") as fh:
                 text = fh.read(4096).decode("utf-8", errors="replace")
+                made = os.fstat(fh.fileno()).st_mtime
         except OSError:
             continue
         # <repository>/.git/worktrees/<name>; a submodule's points into .git/modules instead.
         if text.startswith("gitdir:") and Path(text[7:].strip()).parent.name == "worktrees":
-            return True
+            return by is None or made <= by.timestamp()
     return False
 
 

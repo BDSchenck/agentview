@@ -424,6 +424,8 @@ class _Renderer:
                 used = format_context(agent.context_tokens)
                 first.append_text(_cell(f"{used} ctx" if used else "", CONTEXT_WIDTH, DIM))
                 first.append("  ")
+            if agent.provider == "codex":  # before the place, which narrow terminals cut short
+                first.append("codex ", style=DIM)
             first.append_text(self._where(agent))
             first = _clip(first, self.width)
             if agent.id == self.selected:

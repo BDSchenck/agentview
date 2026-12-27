@@ -27,6 +27,14 @@
 - OpenAI Codex CLI sessions are listed too: every running one, and `codex exec` runs whose worktree
   still exists, with their status, activity, subagents and outcome. `--json` adds `provider`
   (`claude` or `codex`) to agents.
+- `agentview spawn --agent codex` starts a Codex agent in a worktree of its own (Linux only), confined by
+  Codex's sandbox unless `--no-sandbox` is given. `agentview close` closes it once it has ended. Close
+  now also refuses, for any agent, while another Codex session runs in its worktree.
+- `agentview send NAME --message TEXT` (or `--message-file`) gives a finished Codex agent its next
+  message.
+- `agentview wait NAME [--timeout 30m]` returns when an agent of either kind stops working or needs
+  you, with one line and an exit code.
+- Codex agents are marked `codex` in the readout. Enter opens a finished one with `codex resume`.
 - `agentview spawn` takes `--model` and `--effort` and passes them to Claude Code. The JSON result
   includes them when given.
 - `agentview manager --continue` reopens the directory's last agentmanager conversation, and

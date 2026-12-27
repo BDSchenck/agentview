@@ -209,6 +209,8 @@ def test_brief_documents_the_managed_workflow() -> None:
     for taught in ("ListAgents", "SendMessage", "ToolSearch", "notify_when_idle: true"):
         assert taught in brief
     assert "--model NAME" in brief and "--effort LEVEL" in brief
+    for taught in ("--agent codex", "--no-sandbox", "agentview wait NAME", "agentview send NAME"):
+        assert taught in brief
     assert "Do not invent one" not in brief  # it used to say that there is no messaging
     # The brief must not suggest the shortcuts close is designed to refuse.
     for forbidden in ("--force", "branch -D", "reset --hard", "--discard-unpushed"):

@@ -4,7 +4,8 @@
 
 In `--watch`, ↑/↓ (or j/k) highlights an agent, and Enter or a click on its row runs
 `claude attach <job id>` in that same pane, so you can answer a question or approve a prompt.
-The readout resumes when that command exits; how you leave an attached session is up to
+For a Codex agent that has finished it runs `codex resume <id>` instead
+(see [Codex agents](#codex-agents)). The readout resumes when that command exits; how you leave an attached session is up to
 Claude Code (in v2.1.332, Ctrl+Z leaves it running and brings the readout back). Only background agents can be opened like this; an interactive session is already
 in a terminal of its own. Clicks need a terminal that reports them (Windows Terminal, iTerm2,
 most Linux terminals, tmux).
@@ -48,6 +49,45 @@ agentview spawn typos --repo . --base main --model sonnet --effort low --task "F
 Without them Claude Code uses its own defaults. agentmanager leaves them out unless the work is
 clearly simple or hard, or you say which to use. agentview checks the form of a model name, not
 whether your account can use it.
+
+## Codex agents
+
+The readout lists OpenAI Codex CLI sessions beside Claude Code's, marked `codex`. On Linux, agentview
+can also start them. You need the `codex` command on `PATH` and to be signed in (`codex login`):
+
+```bash
+agentview spawn api --repo . --base main --agent codex --task "Add GET /health with tests. Commit."
+agentview wait api --repo . --timeout 1h
+agentview send api --repo . --message "Also cover the error case. Commit."
+agentview close api --repo . --merged-into main
+```
+
+Everything about the worktree, branch, record, history and `close` is as for a Claude Code agent.
+What differs:
+
+- **It runs once and ends.** `codex exec` works through its task and exits. While it runs, nobody can
+  open it, message it or answer it. Afterwards `agentview send` continues the same session, and Enter in
+  the readout opens it with `codex resume` in that pane, in Codex's own sandbox and with its approval
+  prompts (Codex may first ask whether you trust the folder). To open it yourself, use the whole
+  command spawn printed: a bare `codex resume <id>` fails, because Codex cannot find the permissions
+  of the run. Quit Codex again before you send or close.
+- **It is sandboxed.** By default Codex's own sandbox lets it write only to its worktree, what a commit
+  needs in the repository's Git folder, and temporary folders. That guards against accidents, not
+  attacks: it can read your files and use the network. Package caches go to
+  `/tmp/agentview-cache-<uid>`. `--no-sandbox` turns the sandbox off, for its follow-ups too.
+- **It never asks.** So `--ask-permissions` is refused with `--agent codex`, also when it comes from
+  `agentview manager --ask-permissions`.
+- **Close never stops it.** It refuses while Codex runs, while the session is open anywhere, or when
+  that cannot be told. Codex keeps the session itself; agentview deletes only the run's output.
+- `--effort` also takes `none`, `minimal` and `ultra`.
+- **TODAY leaves Codex out**: its agents, tool calls and tokens are not in those totals.
+
+agentmanager's messages and idle notices (`SendMessage`) do not reach Codex agents. It uses `send`, and
+runs `wait` in the background, which ends when the agent does.
+
+`agentview wait` works for both kinds of agent. It prints one line and exits with 0 (finished), 1
+(failed or stopped), 5 (needs you) or 6 (still working after `--timeout`, by default 30 minutes).
+Other codes mean that it could not wait, for example 4 when no such agent is known.
 
 ## Giving an agent a longer task
 
@@ -99,7 +139,7 @@ Ask agentmanager, or run `agentview log --since 12h` (`30m`, `2d` and `1w` work 
 2026-01-15 10:52 closed: api in harbor merged at 9d03e7711
 ```
 
-It holds what `agentview spawn` and `close` did, not what the agents did. A command whose arguments
+It holds what `agentview spawn`, `send` and `close` did, not what the agents did. A command whose arguments
 could not be read, or that was killed, leaves no entry. Agents of another Claude home
 (`CLAUDE_CONFIG_DIR`) have a history of their own. About a thousand to two thousand of the newest
 entries are kept. Delete `~/.agentview/history/` to clear it; nothing depends on it.
@@ -152,13 +192,14 @@ window.
 
 ## What it reads
 
-agentview reads four local sources and joins them into one snapshot per frame:
+agentview reads these local sources and joins them into one snapshot per frame:
 
 | Source | What it gives |
 |---|---|
 | `~/.claude/sessions/*.json` | One file per running session: its status (`busy`, `idle`, `waiting`), name, folder and kind (`interactive`, or `bg` for a background agent). Every entry gets a PID liveness check, since crashed sessions can leave files behind. |
 | `~/.claude/projects/<folder>/<session>.jsonl` | Transcripts. Only a bounded tail is read (256 KB, widening to 4 MB if needed) to find the latest prompt, the current activity, recent tool calls and subagents. TODAY totals read forward incrementally instead. |
 | `claude agents --json --all` | Claude Code's own list of background agents, including finished ones: how each one ended. Asked at most every few seconds; without it the readout still works, without outcomes. |
+| `~/.codex/sessions` and `thread-writer-locks` (or `$CODEX_HOME`) | Codex CLI sessions: a bounded tail of each recent one, and which are still running. |
 | `git worktree list`, `git status`, `git rev-list`, `git diff --shortstat` | Repository and worktree state, read-only, cached, and bounded per refresh in watch mode. |
 
 Each agent is placed in the worktree that contains its current working directory. File paths
@@ -187,7 +228,10 @@ upload anything, install hooks or change any settings, and it strips escape sequ
 everything it prints. `agentview spawn` and `close` change things on purpose: they create and remove worktrees and branches named `agentview/<name>`, start and
 stop agents through Claude Code's own commands, and keep a small record per agent (names, ids
 and paths, never the task) under `~/.agentview/`, with a history of what they did (the same, plus
-times, commit ids and result codes) that only you can read. Git
+times, commit ids and result codes) that only you can read. `agentview send` starts Codex again. The output
+of a Codex agent's latest run, which can quote its task and files, is kept in
+`~/.agentview/codex/`, readable by you only, until the agent is closed; that of a launch that failed
+stays there until you delete it. Git
 itself still honours your repository configuration, as it does for `git status` (Git LFS
 filters, for example), and that includes repositories agentview finds through an agent's
 working directory, not only the ones you name with `--root`. Prompts, paths and commands can
@@ -213,6 +257,9 @@ manager`, and any session you open from the readout, are Claude Code doing whate
 - spawn and close manage only agents that spawn started, in the repository you name; they
   never adopt other sessions. Merging is left to ordinary Git. Close refuses rather than
   forcing anything, so cleaning up abandoned work is a manual job.
+- Codex agents can be started on Linux only, and `spawn` and `close` need `claude` on `PATH` for them
+  too, to see who is in a worktree. Codex does not record that it waits for an approval, so a Codex
+  conversation of your own shows as working then.
 - Background agents need Claude Code with `claude --bg`. Agent-team teammates appear as
   subagents of their lead (tested in in-process mode; split-pane teammates are untested).
 - In a partial clone, Git older than 2.46 may fetch missing objects while agentview measures a

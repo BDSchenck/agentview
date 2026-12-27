@@ -1,4 +1,4 @@
-"""What ``agentview spawn`` and ``close`` did, and ``agentview log``, which shows it.
+"""What ``agentview spawn``, ``send`` and ``close`` did, and ``agentview log``, which shows it.
 
 One JSON line per command, under ``~/.agentview/history/<claude-home digest>.jsonl``: names,
 the repository, branches, ids, times, commit ids and result codes. Never the task, a message or
@@ -40,10 +40,10 @@ _TEXTS = ("code", "name", "repo", "branch", "base", "session_id", "job_id", "com
 
 @dataclass(frozen=True, slots=True)
 class Event:
-    """One finished ``spawn`` or ``close``. ``None`` means not known when it ended."""
+    """One finished ``spawn``, ``send`` or ``close``. ``None`` means not known when it ended."""
 
     time: datetime
-    command: str  # "spawn" or "close"
+    command: str  # "spawn", "send" or "close"
     result: str  # "done", "refused" or "failed"
     code: str | None  # the error code, unless done
     name: str | None
@@ -170,7 +170,7 @@ def _parse(line: bytes) -> Event | None:
         texts = {key: data[key] for key in _TEXTS}
         completed = data["completed"]
         if (
-            data["command"] not in ("spawn", "close")
+            data["command"] not in ("spawn", "send", "close")
             or data["result"] not in ("done", "refused", "failed")
             or not all(value is None or isinstance(value, str) for value in texts.values())
             or not isinstance(completed, list)
@@ -207,7 +207,7 @@ def _stamp(when: datetime) -> str:
 def _describe(event: Event) -> str:
     """One line for a person, in local time."""
     if event.result == "done":
-        what = "started" if event.command == "spawn" else "closed"
+        what = {"spawn": "started", "send": "sent a message to"}.get(event.command, "closed")
     else:
         what = f"{event.command} {event.result}"
     parts = [event.name or event.session_id or "(no valid name)"]
@@ -218,8 +218,11 @@ def _describe(event: Event) -> str:
     if event.result == "done" and event.commit:
         said = "from" if event.command == "spawn" else "merged at"
         parts.append(f"{said} {event.commit[:9]}")
-    if event.result == "done" and event.command == "spawn" and event.job_id:
-        parts.append(f"job {event.job_id}")
+    if event.result == "done" and event.command == "spawn":
+        if event.job_id:
+            parts.append(f"job {event.job_id}")
+        elif event.session_id:  # only Claude Code has jobs
+            parts.append(f"Codex session {event.session_id}")
     if event.result != "done" and event.completed:
         parts.append(f"after {', '.join(event.completed)}")
     when = event.time.astimezone().strftime("%Y-%m-%d %H:%M")
@@ -229,7 +232,7 @@ def _describe(event: Event) -> str:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="agentview log",
-        description="Show what agentview spawn and close did on this machine, oldest first.",
+        description="Show what agentview spawn, send and close did on this machine, oldest first.",
     )
     parser.add_argument(
         "--since", type=parse_since, metavar="TIME", help="only the last 30m, 12h, 2d or 1w"

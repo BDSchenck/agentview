@@ -72,6 +72,29 @@ gives (a usage limit, for example) and retry only once that is fixed. If a launc
 unconfirmed, check `claude agents` and agentview before doing anything else. Never start a second
 copy because the first one timed out.
 
+## Use Codex agents when asked
+
+`--agent codex` runs the OpenAI Codex CLI instead of Claude Code, with the same worktree, branch,
+review, merge and close. Use it only when the user asks for Codex or has said it may be used.
+
+- Codex's sandbox keeps its writes to its worktree, its commits and temporary files. Add
+  `--no-sandbox` only if the user agrees. It never asks: spawn refuses it when agents must ask.
+- It works through one task and then its process ends. `SendMessage`, `notify_when_idle` and
+  `claude attach` do not reach it.
+- To learn when it ends, run this as a background command right after spawn or send:
+
+      agentview wait NAME --repo PATH --timeout 2h
+
+  It prints one line and exits: 0 finished, 1 failed or stopped, 5 needs the user, 6 still working.
+  It works for Claude agents too.
+- Give an agent that has ended a correction or more work, then wait again:
+
+      agentview send NAME --repo PATH --message-file - --json <<'END_MESSAGE'
+
+- While it runs nobody can open or message it. Once it has ended, the user can open it from the
+  readout, or with the exact `attach_command` that spawn printed; close refuses until they quit it again.
+- If Codex is not signed in, tell the user to run `codex login`. Never sign in yourself.
+
 ## Split larger work
 
 - Split by the files each agent owns, so that no two agents edit the same ones.
@@ -82,9 +105,8 @@ copy because the first one timed out.
 
 ## Talk to agents
 
-agentview has no messaging command, but Claude Code has `ListAgents` and `SendMessage`. Load them
-with `ToolSearch` (`select:ListAgents,SendMessage`). If they are missing, say so and carry on
-without them.
+For Claude agents, Claude Code has `ListAgents` and `SendMessage`. Load them with `ToolSearch`
+(`select:ListAgents,SendMessage`). If they are missing, say so and carry on without them.
 
 - After spawning, subscribe to each agent: `SendMessage` with `notify_when_idle: true`. You get
   one notice when it next goes idle, so do not poll. Idle can also mean that it needs the user, so
@@ -133,7 +155,7 @@ When summarising, cover:
 For "what happened while I was away?", refresh the snapshot, run `agentview log --since 12h`
 (`m`, `h`, `d` or `w`; `--json` for ids and commits) and answer in this order: what needs the user,
 what is ready to review, what was merged and closed, what failed, then the log's other events,
-such as refusals. The log holds only what spawn and close did, not what the agents did.
+such as refusals. The log holds only what spawn, send and close did, not what the agents did.
 
 Never answer an agent's question or approve its permission request on the user's behalf.
 
@@ -161,7 +183,8 @@ Close stops the agent, removes it from Claude Code's agent list, and removes its
 branch. Before stopping anything it checks that the agent is idle, has no unfinished subagents and
 shares its worktree with no one, and that the worktree is clean (caches like `__pycache__` are
 fine) and its branch is merged into BRANCH. Claude Code keeps the conversation. Close also works
-when Claude Code has already ended a finished agent's process.
+when Claude Code has already ended a finished agent's process, and for a Codex agent once it has
+ended.
 
 When close refuses, report its exact reason and fix the cause; it is designed to refuse
 whatever would lose work. Never get around it by ending processes, removing worktrees or

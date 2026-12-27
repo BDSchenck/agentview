@@ -318,7 +318,9 @@ class SnapshotBuilder:
                     task=task,
                     result=summary.closing_text if outcome not in (None, "working") else None,
                     quiet_since=(
-                        self._last_sign(record, summary, now) if status == "busy" else None
+                        self._last_sign(record, summary, now, codex_children)
+                        if status == "busy"
+                        else None
                     ),
                 )
             )
@@ -362,15 +364,21 @@ class SnapshotBuilder:
         )
 
     def _last_sign(
-        self, record: SessionRecord, summary: TranscriptSummary, now: datetime
+        self,
+        record: SessionRecord,
+        summary: TranscriptSummary,
+        now: datetime,
+        codex_children: Sequence[CodexSession],
     ) -> datetime | None:
         """When a session or any of its subagents last did something that was recorded. Unknown
         without a dated transcript record: silence cannot be told from a file we cannot read."""
         if summary.path is None or summary.latest_at is None:
             return None
         signs = [summary.latest_at, record.status_updated_at, record.updated_at]
+        if record.provider == "codex":
+            signs += [s.updated_at for s in codex_children if s.meta.root_id == record.session_id]
         # Only asked when it matters: a subagent can be at work while its parent waits for it.
-        if now - summary.latest_at > QUIET_AFTER:
+        elif now - summary.latest_at > QUIET_AFTER:
             signs.append(self.transcripts.subagents_written_at(summary.path, record.session_id))
         return max(sign for sign in signs if sign is not None)
 

@@ -3,16 +3,19 @@ it once its work is merged.
 
 spawn
     Creates the branch ``agentview/NAME`` and the sibling worktree ``<repo>-NAME`` from
-    ``--base``, then starts a Claude Code background agent there with the task. Permissions
+    ``--base``, then starts a Claude Code background agent there with the task, or with
+    ``--agent codex`` a run of the OpenAI Codex CLI. Claude Code's permissions
     are bypassed unless ``--ask-permissions`` is given: the worktree is what keeps the agent's
-    changes apart from everyone else's. If the launch definitely failed, the worktree and branch
-    are taken back while they are still untouched. ``--model`` and ``--effort`` are passed on to Claude Code.
+    changes apart from everyone else's. Codex is confined to the worktree by its own sandbox
+    unless ``--no-sandbox`` is given, and cannot ask. If the launch definitely failed, the worktree and branch
+    are taken back while they are still untouched. ``--model`` and ``--effort`` are passed on.
 
 close
     Refuses unless the agent is idle (or already stopped), has no running subagents, shares
     its worktree with no one, and its worktree is clean and merged into ``--merged-into``.
     Then ``claude stop``, ``claude rm``, plain ``git worktree remove`` and plain
-    ``git branch -d``, rechecking between steps. Nothing is forced.
+    ``git branch -d``, rechecking between steps. Nothing is forced. A Codex agent is never
+    stopped: its run must have ended.
 
 Both take ``--json`` and print exactly one JSON object, and both leave an entry in the history
 that ``agentview log`` shows.
@@ -25,11 +28,13 @@ import json
 import os
 import shutil
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from agentview import codex as codex_cli
 from agentview import history
 from agentview.claude import (
     EFFORT_LEVELS,
@@ -42,10 +47,12 @@ from agentview.claude import (
     model_problem,
     task_problem,
 )
+from agentview.codex import CodexClient, remove_run, runs_directory
 from agentview.git_control import GitControl, GitError, Repository
 from agentview.history import Event
 from agentview.managed import (
     SESSION_ID,
+    CodexProcess,
     ManagedAgent,
     ManagedStore,
     RecordError,
@@ -54,12 +61,22 @@ from agentview.managed import (
     worker_branch,
     worker_path,
 )
-from agentview.paths import claude_home, exists, is_within, normalize_path, sanitize_display
+from agentview.paths import (
+    claude_home,
+    codex_home,
+    exists,
+    is_within,
+    normalize_path,
+    sanitize_display,
+)
+from agentview.sources.codex import CodexReader
 
-Command = Literal["spawn", "close"]
+Command = Literal["spawn", "send", "close"]
+CodexSessions = Callable[[], CodexReader]  # a fresh reader for every check
 SCHEMA_VERSION = 1
 EXIT_OK, EXIT_FAILED, EXIT_INVALID, EXIT_UNAVAILABLE, EXIT_REFUSED = 0, 1, 2, 3, 4
 EXIT_INTERRUPTED = 130
+QUIT_CODEX = "Quit that Codex session first; Codex can take a minute to let go of it."
 
 
 class LifecycleError(Exception):
@@ -73,14 +90,14 @@ class LifecycleError(Exception):
 
 @dataclass
 class Outcome:
-    """What one spawn or close did. ``completed`` lists only steps verified to have happened."""
+    """What one spawn, send or close did. ``completed`` lists only steps verified to have happened."""
 
     command: Command
     agent: ManagedAgent | None = None
     completed: list[str] = field(default_factory=list)
     remaining: list[str] = field(default_factory=list)
     attach_command: str | None = None
-    model: str | None = None  # spawn: as requested; None leaves the choice to Claude Code
+    model: str | None = None  # spawn: as requested; None leaves the choice to its CLI
     effort: str | None = None
     # For the history only: the main checkout, and the commit started from or merged.
     repo: Path | None = None
@@ -106,6 +123,7 @@ class Outcome:
             "agent": None
             if agent is None
             else {
+                "provider": agent.provider,
                 "session_id": agent.session_id,
                 "job_id": agent.job_id,
                 "name": agent.name,
@@ -113,6 +131,7 @@ class Outcome:
                 "worktree": agent.worktree.as_posix(),
                 "branch": agent.branch,
                 "base": agent.base,
+                **(_codex_json(agent.codex) if agent.codex else {}),
             },
             "completed": list(self.completed),
             "remaining": list(self.remaining),
@@ -128,11 +147,20 @@ class Outcome:
         }
 
 
+def _codex_json(run: CodexProcess) -> dict[str, object]:
+    directory = run.run_directory.as_posix() if run.run_directory else None
+    return {"sandbox": run.sandbox, "pid": run.pid, "run_directory": directory}
+
+
+def read_codex() -> CodexReader:
+    return CodexReader(codex_home())
+
+
 def _refuse(code: str, message: str, hint: str | None = None) -> LifecycleError:
     return LifecycleError(EXIT_REFUSED, code, message, hint)
 
 
-def _interrupted() -> LifecycleError:
+def interrupted() -> LifecycleError:
     return LifecycleError(
         EXIT_INTERRUPTED,
         "interrupted",
@@ -140,7 +168,7 @@ def _interrupted() -> LifecycleError:
     )
 
 
-def _wrap(exc: ClaudeError | GitError | RecordError) -> LifecycleError:
+def wrap(exc: ClaudeError | GitError | RecordError) -> LifecycleError:
     if isinstance(exc, RecordError):
         code = "lifecycle_locked" if "lock" in str(exc) else "record_failed"
         return LifecycleError(EXIT_REFUSED if code == "lifecycle_locked" else 1, code, str(exc))
@@ -163,25 +191,65 @@ def spawn(
     ask_permissions: bool = False,
     model: str | None = None,
     effort: str | None = None,
+    codex: CodexClient | None = None,
+    sandbox: bool = True,
+    sessions: CodexSessions = read_codex,
 ) -> Outcome:
+    """``codex`` makes it a Codex agent, confined to its worktree unless ``sandbox`` is False.
+    ``claude`` is needed all the same: it says who else is in a worktree."""
     outcome = Outcome("spawn", remaining=["worktree_create", "session_start"])
     try:
-        _check_choices(model, effort)
+        if codex is not None:
+            _check_codex_possible(ask_permissions, sessions())
+        _check_choices(model, effort, for_codex=codex is not None)
         outcome.model, outcome.effort = model, effort
-        _spawn(outcome, name, repo, base, task, store, claude, git, home, ask_permissions)
+        _spawn(
+            outcome,
+            name,
+            repo,
+            base,
+            task,
+            store,
+            claude,
+            git,
+            home,
+            ask_permissions,
+            codex,
+            sandbox,
+            sessions,
+        )
     except (ClaudeError, GitError, RecordError) as exc:
-        outcome.error = _wrap(exc)
+        outcome.error = wrap(exc)
     except LifecycleError as exc:
         outcome.error = exc
     except KeyboardInterrupt:
-        outcome.error = _interrupted()
+        outcome.error = interrupted()
     return outcome
 
 
-def _check_choices(model: str | None, effort: str | None) -> None:
+def _check_codex_possible(ask_permissions: bool, reader: CodexReader) -> None:
+    if ask_permissions:
+        raise _refuse(
+            "codex_cannot_ask",
+            "Codex agents cannot ask for permission: `codex exec` runs with nobody to answer, so "
+            "it never asks. This agent would have to ask, because of --ask-permissions or because "
+            "agentmanager was started with it.",
+            "Use a Claude Code agent for this task (--agent claude).",
+        )
+    if not reader.locks.available:
+        raise LifecycleError(
+            EXIT_UNAVAILABLE,
+            "codex_unsupported",
+            "agentview can only run Codex agents on Linux: elsewhere it cannot tell whether one is "
+            "still running, and close would always refuse.",
+        )
+
+
+def _check_choices(model: str | None, effort: str | None, *, for_codex: bool = False) -> None:
     if model is not None and (problem := model_problem(model)):
         raise LifecycleError(EXIT_INVALID, "invalid_model", f"Invalid model {model!r}: {problem}.")
-    if effort is not None and (problem := effort_problem(effort)):
+    check_effort = codex_cli.effort_problem if for_codex else effort_problem
+    if effort is not None and (problem := check_effort(effort)):
         raise LifecycleError(
             EXIT_INVALID, "invalid_effort", f"Invalid effort {effort!r}: {problem}."
         )
@@ -198,6 +266,9 @@ def _spawn(
     git: GitControl,
     home: Path,
     ask_permissions: bool,
+    codex: CodexClient | None,
+    sandbox: bool,
+    sessions: CodexSessions,
 ) -> None:
     if not valid_name(name):
         raise LifecycleError(
@@ -209,16 +280,18 @@ def _spawn(
     if problem := task_problem(task):
         raise LifecycleError(EXIT_INVALID, "invalid_task", f"Invalid task: {problem}.")
     model, effort = outcome.model, outcome.effort
-    claude.check_command(
-        claude.background_command(
-            name, task, ask_permissions=ask_permissions, model=model, effort=effort
+    if codex is None:
+        claude.check_command(
+            claude.background_command(
+                name, task, ask_permissions=ask_permissions, model=model, effort=effort
+            )
         )
-    )
     repository = git.repository(repo_arg.absolute())
     main = outcome.repo = repository.main
     if not git.valid_branch_name(main, base):
         raise LifecycleError(EXIT_INVALID, "invalid_branch", f"{base!r} is not a branch name.")
-    claude.check_supported()
+    if codex is None:
+        claude.check_supported()
 
     with store.lock():
         base_oid = outcome.commit = git.branch_tip(main, base)
@@ -250,41 +323,72 @@ def _spawn(
             worktree=path,
             branch=branch,
             base=base,
+            codex=CodexProcess(sandbox=sandbox) if codex is not None else None,
         )
         store.save(record)
         outcome.agent = record
         git.create_worktree(main, path=path, branch=branch, base_oid=base_oid)
         outcome.done("worktree_created", "worktree_create")
         try:
-            job_id = claude.start_background(
-                cwd=path,
-                name=name,
-                task=task,
-                ask_permissions=ask_permissions,
-                trust_dir=main,
-                model=model,
-                effort=effort,
-            )
+            if codex is not None:
+                run = codex.launch(
+                    path,
+                    task,
+                    model=model,
+                    effort=effort,
+                    permissions="worktree" if sandbox else "bypass",
+                )
+            else:
+                job_id = claude.start_background(
+                    cwd=path,
+                    name=name,
+                    task=task,
+                    ask_permissions=ask_permissions,
+                    trust_dir=main,
+                    model=model,
+                    effort=effort,
+                )
         except ClaudeError as exc:
-            if exc.code in NOT_STARTED:
+            if exc.code in (NOT_STARTED if codex is None else codex_cli.NOT_STARTED):
                 # Nothing was started, so the new worktree and branch should be unused: take
                 # them back so the same spawn can simply be run again.
                 before = frozenset(a.job_id for a in listed)
-                kept = _undo_spawn(outcome, record, store, claude, git, base_oid, home, before)
+                kept = _undo_spawn(
+                    outcome, record, store, claude, git, base_oid, home, before, sessions
+                )
                 if kept is not None:
                     exc.hint = f"{exc.hint} {kept}" if exc.hint else kept
-                elif exc.hint is None:
-                    exc.hint = (
+                elif exc.hint is None or codex is not None:
+                    exc.hint = (f"{exc.hint} " if exc.hint else "") + (
                         "The new worktree and branch were removed again, so the same spawn can be "
                         "retried once the cause is fixed."
                     )
+            elif codex is not None and exc.hint is None:
+                exc.hint = (
+                    f"The worktree {path} and its record were kept. Check that process before "
+                    "retrying; do not start a second copy."
+                )
             raise
+        if codex is not None:
+            record = codex_record(record, run)
+            store.save(record)
+            outcome.agent = record
+            outcome.done("session_started", "session_start")
+            outcome.attach_command = " ".join(codex_cli.open_command(run.thread_id))
+            return
         agent = claude.confirm_launch(job_id, name=name, cwd=path)
         record = replace(record, session_id=agent.session_id, job_id=job_id)
         store.save(record)
         outcome.agent = record
         outcome.done("session_started", "session_start")
         outcome.attach_command = f"claude attach {job_id}"
+
+
+def codex_record(record: ManagedAgent, run: codex_cli.CodexRun) -> ManagedAgent:
+    """The record of a Codex agent whose latest run is ``run``."""
+    assert record.codex is not None
+    process = CodexProcess(record.codex.sandbox, run.pid, run.process_start, run.directory)
+    return replace(record, session_id=run.thread_id, codex=process)
 
 
 def _undo_spawn(
@@ -296,6 +400,7 @@ def _undo_spawn(
     base_oid: str,
     home: Path,
     jobs_before: frozenset[str],
+    sessions: CodexSessions,
 ) -> str | None:
     """Take back a worktree in which no agent started, if Claude Code lists no new job for it and
     it is still exactly as made: the same registered worktree, on its branch, at the base commit,
@@ -315,7 +420,9 @@ def _undo_spawn(
                     f"remove them with: {cleanup}"
                 )
         # The checkout last: looking for occupants takes a while, and removal deletes files.
-        unchanged = not _occupied(record, claude, home) and _untouched(record, git, base_oid)
+        unchanged = not _occupied(record, claude, home, sessions) and _untouched(
+            record, git, base_oid
+        )
     except (ClaudeError, GitError, LifecycleError):
         unchanged = False
     if not unchanged:  # something (a checkout hook, another session) uses it: keep it, say so
@@ -364,10 +471,13 @@ def _untouched(record: ManagedAgent, git: GitControl, base_oid: str) -> bool:
     )
 
 
-def _occupied(record: ManagedAgent, claude: ClaudeClient, home: Path) -> bool:
+def _occupied(
+    record: ManagedAgent, claude: ClaudeClient, home: Path, sessions: CodexSessions
+) -> bool:
     _native(record, claude)  # refuses if a background job is running there
     occupancy = _occupancy(home, record)
-    return bool(occupancy.others or occupancy.uncertain)
+    others, uncertain = _codex_occupants(record, sessions())
+    return bool(occupancy.others or occupancy.uncertain or others or uncertain)
 
 
 # --------------------------------------------------------------------------- close
@@ -469,6 +579,49 @@ def _occupancy(home: Path, record: ManagedAgent) -> _Occupancy:
     )
 
 
+def _codex_occupants(record: ManagedAgent, reader: CodexReader) -> tuple[list[str], str | None]:
+    """The other Codex sessions running in the worktree, and why there may be more, if so."""
+    others, uncertain = [], None
+    for session in reader.occupants(datetime.now(timezone.utc)):
+        if session.thread_id == record.session_id:
+            continue
+        if any(is_within(place, record.worktree) for place in session.places):
+            others.append(f"Codex session {session.thread_id}")
+        elif not session.places:
+            uncertain = f"it is unknown where Codex session {session.thread_id} is working"
+    return others, uncertain
+
+
+def _check_codex_ended(record: ManagedAgent, reader: CodexReader) -> None:
+    """A Codex agent can be closed once no process has its session and its last turn is over,
+    which includes one cut short because its process was killed."""
+    run, session_id = record.codex, record.session_id
+    if run is None or session_id is None:  # never known to have started
+        return
+    refuse = f"Refusing to close {record.name}: "
+    running = run.pid is not None and codex_cli.is_running(run.pid, run.process_start)
+    session = reader.find(session_id, datetime.now(timezone.utc))
+    liveness = session.liveness if session else reader.locks.state(session_id)[0]
+    if running or (liveness == "alive" and (session is None or session.state == "working")):
+        raise _refuse(
+            "agent_busy",
+            f"{refuse}Codex is still running.",
+            f"Wait for it: agentview wait {record.name} --repo {record.repo}",
+        )
+    if liveness == "alive":
+        raise _refuse(
+            "agent_busy",
+            f"{refuse}its session is open in another Codex process.",
+            QUIT_CODEX,
+        )
+    if liveness != "dead" or session is None or session.state == "unknown":
+        raise _refuse(
+            "agent_state_unknown",
+            f"{refuse}it cannot be told whether Codex has finished with session {session_id}.",
+            "Its files are looked for in $CODEX_HOME, or ~/.codex.",
+        )
+
+
 def _unfinished(children: list[Path]) -> list[Path]:
     """The subagents not marked finished. The readout hides quiet ones; close must not."""
     from agentview.sources.transcripts import read_meta
@@ -499,16 +652,30 @@ def close(
     claude: ClaudeClient,
     git: GitControl,
     home: Path,
+    sessions: CodexSessions = read_codex,
+    runs: Path | None = None,
 ) -> Outcome:
+    """``runs`` is the folder that holds the output of Codex runs, when it is not the usual one."""
     outcome = Outcome("close")
     try:
-        _close(outcome, selector, repo, merged_into, store, claude, git, home)
+        _close(
+            outcome,
+            selector,
+            repo,
+            merged_into,
+            store,
+            claude,
+            git,
+            home,
+            sessions,
+            runs or runs_directory(),
+        )
     except (ClaudeError, GitError, RecordError) as exc:
-        outcome.error = _wrap(exc)
+        outcome.error = wrap(exc)
     except LifecycleError as exc:
         outcome.error = exc
     except KeyboardInterrupt:
-        outcome.error = _interrupted()
+        outcome.error = interrupted()
     return outcome
 
 
@@ -521,6 +688,8 @@ def _close(
     claude: ClaudeClient,
     git: GitControl,
     home: Path,
+    sessions: CodexSessions,
+    runs: Path,
 ) -> None:
     if selector == "agentmanager":
         raise _refuse("manager_target", "Refusing to close agentmanager: it cannot close itself.")
@@ -544,12 +713,14 @@ def _close(
                 "wrong_merge_target",
                 f"Refusing to close {name}: it was started from {record.base}, not {merged_into}.",
             )
-        native = _check_agent(record, claude, home)
+        native = _check_agent(record, claude, home, sessions)
+        run_directory = record.codex.run_directory if record.codex else None
         outcome.remaining = [
             *(["session_stop"] if native is not None and native.running else []),
             *(["session_remove"] if native is not None else []),
             "worktree_remove",
             "branch_delete",
+            *(["run_files_delete"] if run_directory is not None else []),
             "record_delete",
         ]
         tip = outcome.commit = _check_git(record, repository, git)
@@ -564,7 +735,9 @@ def _close(
 
         if native is not None and native.running:
             assert record.job_id is not None
-            native = _check_agent(record, claude, home)  # it may have resumed during the checks
+            native = _check_agent(
+                record, claude, home, sessions
+            )  # it may have resumed during the checks
             if native is not None and native.running:
                 _stop(record.job_id, claude)
                 claude.wait_stopped(record.job_id)
@@ -578,7 +751,7 @@ def _close(
             else:
                 outcome.done("session_stopped", "session_stop")
             try:
-                native = _check_agent(record, claude, home, stopping=True)
+                native = _check_agent(record, claude, home, sessions, stopping=True)
                 if _check_git(record, repository, git) != tip:
                     raise _refuse("unsafe_worktree", "its branch moved.")
             except LifecycleError as exc:
@@ -592,7 +765,7 @@ def _close(
         main = repository.main
         if git.find_worktree(main, record.worktree) is not None:
             try:  # the last look before Git deletes anything
-                _check_agent(record, claude, home, stopping=True)
+                _check_agent(record, claude, home, sessions, stopping=True)
                 if _check_git(record, repository, git) != tip:
                     raise _refuse("unsafe_worktree", "its branch moved.")
             except LifecycleError as exc:
@@ -614,6 +787,9 @@ def _close(
                     EXIT_FAILED, "branch_delete_failed", f"{record.branch} is still there."
                 )
         outcome.done("branch_deleted", "branch_delete")
+        # Only output: if it cannot be deleted, "remaining" says so and the close still counts.
+        if run_directory is not None and remove_run(run_directory, runs):
+            outcome.done("run_files_deleted", "run_files_delete")
         store.delete(record)
         outcome.done("record_deleted", "record_delete")
 
@@ -669,22 +845,31 @@ def _native(record: ManagedAgent, claude: ClaudeClient) -> NativeAgent | None:
 
 
 def _check_agent(
-    record: ManagedAgent, claude: ClaudeClient, home: Path, *, stopping: bool = False
+    record: ManagedAgent,
+    claude: ClaudeClient,
+    home: Path,
+    sessions: CodexSessions,
+    *,
+    stopping: bool = False,
 ) -> NativeAgent | None:
     """Claude Code's view and agentview's must agree that closing now loses nothing.
 
     Before the stop the agent must be idle with no unfinished subagents; once stopped (or when
     Claude Code no longer lists it) it must have no live registry entry either. Nobody else may
-    be in the worktree, and every session file must be readable.
+    be in the worktree, and every session file must be readable. A Codex agent must have ended.
     """
     name = record.name
+    _check_codex_ended(record, sessions())
     native = _native(record, claude)
     occupancy = _occupancy(home, record)
-    if occupancy.uncertain:
+    codex_others, codex_uncertain = _codex_occupants(record, sessions())
+    others = (*occupancy.others, *codex_others)
+    uncertain = occupancy.uncertain or codex_uncertain
+    if uncertain:
         raise _refuse(
             "registry_unreadable",
             f"Refusing to close {name}: it is not certain who is working in the worktree "
-            f"({occupancy.uncertain}).",
+            f"({uncertain}).",
             "Retry in a moment; a session may have been writing its file.",
         )
     running = native is not None and native.running
@@ -718,13 +903,13 @@ def _check_agent(
             )
     if occupancy.children:
         raise _refuse("active_subagents", f"Refusing to close {name}: it has running subagents.")
-    if occupancy.others:
+    if others:
         raise _refuse(
             "foreign_occupant",
-            f"Refusing to close {name}: {', '.join(occupancy.others)} is working in its worktree.",
+            f"Refusing to close {name}: {', '.join(others)} is working in its worktree.",
             f"agentmanager's own last command ran in that worktree. Run a separate command from "
             f"the main checkout first (`cd {record.repo}`), then try again."
-            if occupancy.manager_passing and len(occupancy.others) == 1
+            if occupancy.manager_passing and len(others) == 1
             else None,
         )
     return native
@@ -831,7 +1016,7 @@ def _check_main(git: GitControl, main: Path, base: str, prefix: str) -> None:
 # --------------------------------------------------------------------------- CLI
 
 
-class _Parser(argparse.ArgumentParser):
+class Parser(argparse.ArgumentParser):
     """Raise instead of printing and exiting, so --json can report errors as JSON."""
 
     def error(self, message: str) -> None:  # type: ignore[override]
@@ -840,10 +1025,16 @@ class _Parser(argparse.ArgumentParser):
 
 def build_parser(command: Command) -> argparse.ArgumentParser:
     if command == "spawn":
-        parser = _Parser(
+        parser = Parser(
             prog="agentview spawn",
             allow_abbrev=False,
-            description="Start a Claude Code background agent in a new worktree of its own.",
+            description="Start a background agent in a new worktree of its own.",
+        )
+        parser.add_argument(
+            "--agent",
+            choices=("claude", "codex"),
+            default="claude",
+            help="whose agent: Claude Code (default) or the OpenAI Codex CLI",
         )
         parser.add_argument("name", help="agent name: lowercase letters, digits and hyphens")
         parser.add_argument("--repo", required=True, type=Path, help="the repository")
@@ -856,20 +1047,26 @@ def build_parser(command: Command) -> argparse.ArgumentParser:
             help="read the task from a UTF-8 file instead, exactly as written (-: standard input)",
         )
         parser.add_argument(
-            "--model", metavar="NAME", help="the agent's model (default: Claude Code's own choice)"
+            "--model", metavar="NAME", help="the agent's model (default: its CLI's own choice)"
         )
         parser.add_argument(
             "--effort",
             metavar="LEVEL",
-            help=f"{', '.join(EFFORT_LEVELS)} (default: Claude Code's own choice)",
+            help=f"{', '.join(EFFORT_LEVELS)}; Codex also takes none, minimal and ultra "
+            "(default: its CLI's own choice)",
         )
         parser.add_argument(
             "--ask-permissions",
             action="store_true",
-            help="keep Claude Code's permission prompts (default: bypassed)",
+            help="keep Claude Code's permission prompts (default: bypassed; not with Codex)",
+        )
+        parser.add_argument(
+            "--no-sandbox",
+            action="store_true",
+            help="let a Codex agent write outside its worktree (default: Codex's own sandbox)",
         )
     else:
-        parser = _Parser(
+        parser = Parser(
             prog="agentview close",
             allow_abbrev=False,
             description="Stop an agent started by agentview spawn and remove its merged worktree.",
@@ -883,8 +1080,8 @@ def build_parser(command: Command) -> argparse.ArgumentParser:
     return parser
 
 
-def _read_task(source: str) -> str:
-    """The task in the file ``source`` (``-``: standard input), byte for byte."""
+def read_text(source: str, what: str = "task") -> str:
+    """The task (or message) in the file ``source`` (``-``: standard input), byte for byte."""
     where = "standard input" if source == "-" else source
     limit = MAX_TASK_BYTES + 1  # enough to see that it is too long, however long it is
     try:
@@ -898,20 +1095,20 @@ def _read_task(source: str) -> str:
     except (OSError, ValueError) as exc:
         reason = getattr(exc, "strerror", None) or exc
         raise LifecycleError(
-            EXIT_INVALID, "invalid_task", f"Could not read the task from {where}: {reason}."
+            EXIT_INVALID, f"invalid_{what}", f"Could not read the {what} from {where}: {reason}."
         ) from exc
     if len(data) == limit:
-        problem = f"the task is longer than {MAX_TASK_BYTES} bytes"
-        raise LifecycleError(EXIT_INVALID, "invalid_task", f"Invalid task: {problem}.")
+        problem = f"the {what} is longer than {MAX_TASK_BYTES} bytes"
+        raise LifecycleError(EXIT_INVALID, f"invalid_{what}", f"Invalid {what}: {problem}.")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise LifecycleError(
-            EXIT_INVALID, "invalid_task", f"The task in {where} is not valid UTF-8."
+            EXIT_INVALID, f"invalid_{what}", f"The {what} in {where} is not valid UTF-8."
         ) from exc
 
 
-def _remember(outcome: Outcome, selector: str, repo: Path) -> None:
+def remember(outcome: Outcome, selector: str, repo: Path) -> None:
     """Add what happened to the history. Never fails: the work itself is already done.
 
     Arguments are kept only once checked: a misquoted command can put its task anywhere."""
@@ -945,7 +1142,7 @@ def _remember(outcome: Outcome, selector: str, repo: Path) -> None:
         pass
 
 
-def _report(outcome: Outcome, as_json: bool) -> None:
+def report(outcome: Outcome, as_json: bool) -> None:
     if as_json:
         sys.stdout.write(json.dumps(outcome.to_json()) + "\n")
         sys.stdout.flush()
@@ -955,7 +1152,13 @@ def _report(outcome: Outcome, as_json: bool) -> None:
         if outcome.command == "spawn":
             where = sanitize_display(str(agent.worktree))
             print(f"Started {agent.name} in {where} on {agent.branch}.")
-            print(f"Attach with: {outcome.attach_command}")
+            if agent.codex is not None:
+                print(f"Wait for it with: agentview wait {agent.name} --repo {agent.repo}")
+                print(f"Open it once it has finished with: {outcome.attach_command}")
+            else:
+                print(f"Attach with: {outcome.attach_command}")
+        elif outcome.command == "send":
+            print(f"Sent the message to {agent.name}, which is working again.")
         else:
             print(f"Closed {agent.name}. Its worktree and branch were removed.")
         return
@@ -968,19 +1171,28 @@ def _report(outcome: Outcome, as_json: bool) -> None:
         print(f"  Done before stopping: {', '.join(outcome.completed)}.", file=sys.stderr)
 
 
+def find_codex() -> CodexClient:
+    found = shutil.which("codex")
+    if found is None:
+        raise LifecycleError(
+            EXIT_UNAVAILABLE, "codex_unavailable", "The 'codex' command was not found on PATH."
+        )
+    return CodexClient(os.path.abspath(found))
+
+
 def main(command: Command, argv: list[str]) -> int:
     as_json = "--json" in argv[: argv.index("--")] if "--" in argv else "--json" in argv
     try:
         args = build_parser(command).parse_args(argv)
     except LifecycleError as exc:
         outcome = Outcome(command, error=exc)
-        _report(outcome, as_json)
+        report(outcome, as_json)
         return outcome.exit_code
     outcome = Outcome(command)
     try:
         task = ""
         if command == "spawn":
-            task = args.task if args.task_file is None else _read_task(args.task_file)
+            task = args.task if args.task_file is None else read_text(args.task_file)
         found = shutil.which("claude")
         # Absolute, so the program checked here is the one run from the worktree later.
         claude_exe = os.path.abspath(found) if found else None
@@ -988,7 +1200,9 @@ def main(command: Command, argv: list[str]) -> int:
             raise LifecycleError(
                 EXIT_UNAVAILABLE,
                 "claude_unavailable",
-                "The 'claude' command was not found on PATH.",
+                "The 'claude' command was not found on PATH."
+                + (" agentview needs it for Codex agents too, to see who is in a worktree.")
+                * (getattr(args, "agent", "claude") == "codex"),
                 "Install Claude Code: https://docs.claude.com/en/docs/claude-code",
             )
         home = claude_home()
@@ -996,6 +1210,12 @@ def main(command: Command, argv: list[str]) -> int:
         client = ClaudeClient(claude_exe)
         git = GitControl()
         if command == "spawn":
+            if args.no_sandbox and args.agent != "codex":
+                raise LifecycleError(
+                    EXIT_INVALID,
+                    "invalid_arguments",
+                    "--no-sandbox is only for --agent codex: Claude Code agents have no sandbox.",
+                )
             outcome = spawn(
                 args.name,
                 repo=args.repo,
@@ -1010,6 +1230,8 @@ def main(command: Command, argv: list[str]) -> int:
                 or os.environ.get("AGENTVIEW_ASK_PERMISSIONS") == "1",
                 model=args.model,
                 effort=args.effort,
+                codex=find_codex() if args.agent == "codex" else None,
+                sandbox=not args.no_sandbox,
             )
         else:
             outcome = close(
@@ -1024,7 +1246,7 @@ def main(command: Command, argv: list[str]) -> int:
     except LifecycleError as exc:
         outcome.error = exc
     except KeyboardInterrupt:
-        outcome.error = _interrupted()
-    _remember(outcome, args.name, args.repo)
-    _report(outcome, as_json)
+        outcome.error = interrupted()
+    remember(outcome, args.name, args.repo)
+    report(outcome, as_json)
     return outcome.exit_code

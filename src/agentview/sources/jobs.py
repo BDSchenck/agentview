@@ -131,7 +131,6 @@ def _parse_row(row: Any) -> BackgroundJob | None:
     pid = row.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid <= MAX_PID:
         pid = None
-    state = row.get("state")
     return BackgroundJob(
         session_id=session_id,
         job_id=job_id,
@@ -139,10 +138,14 @@ def _parse_row(row: Any) -> BackgroundJob | None:
         cwd=cwd,
         pid=pid,
         status=optional_str(row.get("status")),
-        state=_STATES.get(state) if isinstance(state, str) else None,
+        state=job_state(row.get("state")),
         waiting_for=optional_str(row.get("waitingFor")),
         started_at=ms_to_datetime(row.get("startedAt")),
     )
+
+
+def job_state(value: object) -> JobState | None:
+    return _STATES.get(value) if isinstance(value, str) else None
 
 
 class JobReader:

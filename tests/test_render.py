@@ -421,3 +421,13 @@ def test_the_selected_agent_is_always_on_screen(height: int) -> None:
         if top is not None and ids.index(top) <= ids.index(chosen) <= previous_last:
             assert rows[min(rows)] == top  # still on screen: nothing moved
         top, previous_last = rows[min(rows)], last
+
+
+@pytest.mark.parametrize("width", [40, 50, 75, 80, 105, 140])
+def test_codex_agents_are_marked_at_every_width(width: int) -> None:
+    mine = agent("a-long-agent-name", provider="codex", context_tokens=120_000)
+    snap = snapshot([mine, agent("other")])
+    text = text_of(snap, width)
+    (row,) = [line for line in text.splitlines() if line.startswith("● a-long")]
+    assert " codex " in row
+    assert text.count("codex") == 1

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from agentview import keys
+from agentview import cli, keys
 from agentview.cli import _move, attach_command
 from agentview.keys import ESCAPE_WAIT, Decoder, Event, KeyReader, parse
 from agentview.model import Agent, Snapshot, Today
@@ -291,6 +291,33 @@ def agent(name: str, kind: str = "bg", status: str = "busy", job: str | None = "
         last_activity_at=None,
         started_at=None,
         subagents=(),
+    )
+
+
+def test_enter_opens_a_codex_session_only_once_it_has_ended(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
+    running = replace(agent("api", job=None), provider="codex", cwd=tmp_path)
+    assert "a running codex exec cannot be opened" in str(attach_command(running))
+    ended = replace(running, liveness="dead", status="dead")
+    resume = ["/usr/bin/codex", "resume", "--sandbox", "workspace-write"]
+    resume += ["--ask-for-approval", "on-request", "--no-daemon"]
+    assert attach_command(ended) == [*resume, "-C", str(tmp_path), ended.id]
+    gone = replace(ended, cwd=tmp_path / "gone")
+    assert attach_command(gone) == [*resume, ended.id]
+    assert "already open" in str(attach_command(replace(running, status="idle")))
+    doubtful = replace(running, liveness="unknown", status="unknown")
+    assert "cannot tell" in str(attach_command(doubtful))
+    mine = replace(ended, kind="interactive")
+    assert "not a background agent" in str(attach_command(mine))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    assert attach_command(ended) == "codex is not on PATH"
+
+
+def test_a_session_that_fails_names_its_command() -> None:
+    assert cli._run_attached(["/nonexistent/codex", "resume", "x"]) == (
+        "could not start codex resume: No such file or directory"
     )
 
 

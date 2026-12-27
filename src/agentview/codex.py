@@ -35,7 +35,7 @@ from typing import Any, Literal
 
 from agentview.claude import ClaudeError, claude_environment, model_problem, task_problem
 from agentview.manager import batch_file_unsafe
-from agentview.paths import codex_home, normalize_path
+from agentview.paths import codex_home, exists, normalize_path
 from agentview.sources.codex import (
     NOT_SIGNED_IN,
     THREAD_ID,
@@ -45,6 +45,20 @@ from agentview.sources.codex import (
 )
 
 EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+# Error codes that mean no run was left behind. ``launch_unconfirmed`` is not one of them.
+NOT_STARTED = frozenset(
+    {
+        "codex_signed_out",
+        "codex_unavailable",
+        "codex_usage_limit",
+        "git_failed",
+        "launch_failed",
+        "launch_timeout",
+        "no_run_directory",
+        "not_a_worktree",
+        "unsafe_batch_command",
+    }
+)
 PROFILE = "agentview-worktree"
 START_TIMEOUT = 30.0  # for the session's id
 SETTLE = 3.0  # then, how long to watch for a turn that fails at once (a usage limit)
@@ -94,6 +108,27 @@ def runs_directory(user_home: Path | None = None) -> Path:
     return (user_home or Path.home()) / ".agentview" / "codex"
 
 
+def remove_run(directory: Path, runs: Path) -> bool:
+    """Delete a run's folder: the three files agentview made there, then the folder. Anything that
+    is not directly inside ``runs``, is a link, or holds something else is left. True once gone."""
+    if directory.parent != runs or directory.name in ("", ".", "..") or directory.is_symlink():
+        return False
+    run = CodexRun("", 0, None, directory)
+    try:
+        if not exists(directory):
+            return True
+        if {p.name for p in directory.iterdir()} - {
+            p.name for p in (run.events, run.errors, run.last_message)
+        }:
+            return False
+        for path in (run.events, run.errors, run.last_message):
+            path.unlink(missing_ok=True)
+        directory.rmdir()
+    except OSError:
+        return False
+    return True
+
+
 # --------------------------------------------------------------------------- permissions
 
 
@@ -140,6 +175,22 @@ def _cache_directory() -> Path:
         except OSError:
             pass
     return Path(tempfile.mkdtemp(prefix="agentview-cache-"))
+
+
+def open_command(
+    thread_id: str, *, executable: str = "codex", folder: Path | None = None
+) -> list[str]:
+    """The command that opens an ended run for the user to continue by hand.
+
+    Codex saves the name of a session's permission profile, but agentview's exists only on the
+    command line of its runs, and Codex refuses to open a session whose profile it cannot find. So
+    this names permissions of its own: Codex's usual sandbox, asking for the rest. The user is there
+    to answer. Without ``--no-daemon`` a background server of Codex's would hold the session for a
+    while after the user has left it. ``folder`` keeps Codex from asking which one to use."""
+    options = ["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--no-daemon"]
+    if folder is not None:
+        options += ["-C", str(folder)]
+    return [executable, "resume", *options, thread_id]
 
 
 # --------------------------------------------------------------------------- processes
@@ -394,7 +445,11 @@ class CodexClient:
             env.update(XDG_CACHE_HOME=cache, npm_config_cache=str(Path(cache) / "npm"))
         process = self._spawn(command, worktree, env, run)
         seen = _process(process.pid)  # not collected yet, so it is there even if it has ended
-        found = self._wait_started(process, run)
+        try:
+            found = self._wait_started(process, run)
+        except KeyboardInterrupt:
+            self._abandon(process)
+            raise
         if thread_id is not None and found != thread_id:
             self._abandon(process)
             raise CodexError(1, "launch_unconfirmed", "Codex resumed another session; stopped it.")

@@ -1,9 +1,12 @@
-"""Records of the agents ``agentview spawn`` started, so ``agentview close`` knows what it owns.
+"""Records of the agents ``agentview spawn`` started, so ``close``, ``send`` and ``wait`` know them.
 
 One small JSON file per agent, under ``~/.agentview/managed/<claude-home digest>/``. A record
 holds identities and locations only: never the task, a transcript or anything from Claude
 Code's own files. It is evidence of ownership, not authority: close re-derives the expected
 branch and worktree and checks them against Git before touching anything.
+
+A Codex agent's record has one more key, ``codex``. A record without it is a Claude Code agent's,
+written exactly as before there were others.
 """
 
 from __future__ import annotations
@@ -14,12 +17,13 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agentview.model import Provider
 from agentview.paths import is_file, normalize_path
 
 SCHEMA_VERSION = 1
@@ -43,8 +47,19 @@ class RecordError(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class CodexProcess:
+    """A Codex agent's latest ``codex exec`` run. The first three are ``None`` until it started."""
+
+    sandbox: bool  # False: started with --no-sandbox, and so are its follow-ups
+    pid: int | None = None
+    process_start: str | None = None
+    run_directory: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ManagedAgent:
-    """An agent started by ``agentview spawn``. The ids are ``None`` until launch is confirmed."""
+    """An agent started by ``agentview spawn``. The ids are ``None`` until launch is confirmed.
+    A Codex agent has no job id; its session id is Codex's thread id."""
 
     session_id: str | None
     job_id: str | None
@@ -54,6 +69,11 @@ class ManagedAgent:
     worktree: Path
     branch: str
     base: str
+    codex: CodexProcess | None = None
+
+    @property
+    def provider(self) -> Provider:
+        return "claude" if self.codex is None else "codex"
 
 
 def valid_name(name: str) -> bool:
@@ -95,7 +115,7 @@ class ManagedStore:
             files = sorted(p for p in self.directory.glob("*.json") if is_file(p))
         except OSError as exc:
             raise RecordError(f"could not list agent records in {self.directory}") from exc
-        return tuple(self._read(path) for path in files)
+        return tuple(self.read(path) for path in files)
 
     def resolve(self, selector: str, *, common_dir: Path) -> ManagedAgent | None:
         """The record for an exact name or full session id in this repository, if any."""
@@ -118,6 +138,13 @@ class ManagedStore:
         for field in _FIELDS:
             value = getattr(record, field)
             payload[field] = value.as_posix() if isinstance(value, Path) else value
+        if (run := record.codex) is not None:
+            payload["codex"] = {
+                "sandbox": run.sandbox,
+                "pid": run.pid,
+                "process_start": run.process_start,
+                "run_directory": run.run_directory.as_posix() if run.run_directory else None,
+            }
         data = (json.dumps(payload, indent=2) + "\n").encode("ascii")
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -161,7 +188,7 @@ class ManagedStore:
             except FileExistsError:
                 if monotonic() >= deadline:
                     raise RecordError(
-                        f"another agentview spawn or close is running (lock: {path}). If none "
+                        f"another agentview spawn, send or close is running (lock: {path}). If none "
                         "is, delete that file and retry."
                     ) from None
                 sleep(LOCK_POLL)
@@ -177,7 +204,7 @@ class ManagedStore:
             except OSError:
                 pass
 
-    def _read(self, path: Path) -> ManagedAgent:
+    def read(self, path: Path) -> ManagedAgent:
         try:
             if path.stat().st_size > MAX_RECORD_BYTES:
                 raise RecordError(f"the agent record {path} is too large")
@@ -187,7 +214,7 @@ class ManagedStore:
         if (
             not isinstance(data, dict)
             or data.get("schema_version") != SCHEMA_VERSION
-            or set(data) != {"schema_version", *_FIELDS}
+            or set(data) - {"codex"} != {"schema_version", *_FIELDS}
         ):
             raise RecordError(f"the agent record {path} is not in a format agentview knows")
         try:
@@ -200,6 +227,7 @@ class ManagedStore:
                 worktree=Path(_text(data["worktree"])),
                 branch=_text(data["branch"]),
                 base=_text(data["base"]),
+                codex=_codex(data["codex"]) if "codex" in data else None,
             )
             _check(record)
         except (TypeError, ValueError) as exc:
@@ -219,6 +247,41 @@ def _optional(value: Any) -> str | None:
     return None if value is None else _text(value)
 
 
+def _codex(data: Any) -> CodexProcess:
+    if not isinstance(data, dict) or set(data) != {
+        "sandbox",
+        "pid",
+        "process_start",
+        "run_directory",
+    }:
+        raise ValueError("unknown Codex fields")
+    directory = _optional(data["run_directory"])
+    return CodexProcess(
+        sandbox=data["sandbox"],
+        pid=data["pid"],
+        process_start=_optional(data["process_start"]),
+        run_directory=Path(directory) if directory else None,
+    )
+
+
+def codex_names(store: ManagedStore) -> Mapping[str, str]:
+    """The names given to Codex agents, by session id, for the readout. Unlike the commands that
+    act on records, it passes over those it cannot read."""
+    names = {}
+    try:
+        files = sorted(store.directory.glob("*.json"))
+    except OSError:
+        return {}
+    for path in files:
+        try:
+            record = store.read(path)
+        except RecordError:
+            continue
+        if record.codex is not None and record.session_id is not None:
+            names[record.session_id] = record.name
+    return names
+
+
 def _check(record: ManagedAgent) -> None:
     """The invariants every record satisfies; a record that breaks one is never trusted."""
     if not valid_name(record.name):
@@ -229,6 +292,9 @@ def _check(record: ManagedAgent) -> None:
         raise ValueError("paths must be absolute")
     if normalize_path(record.worktree) != normalize_path(worker_path(record.repo, record.name)):
         raise ValueError("worktree does not match the name")
+    if record.codex is not None:
+        _check_codex(record, record.codex)
+        return
     if (record.session_id is None) != (record.job_id is None):
         raise ValueError("session and job ids are set together")
     if record.session_id is not None and record.job_id is not None:
@@ -236,3 +302,17 @@ def _check(record: ManagedAgent) -> None:
             raise ValueError("malformed session or job id")
         if record.session_id[:8] != record.job_id:
             raise ValueError("job id must prefix the session id")
+
+
+def _check_codex(record: ManagedAgent, run: CodexProcess) -> None:
+    started = (record.session_id, run.pid, run.run_directory)
+    if record.job_id is not None or type(run.sandbox) is not bool:
+        raise ValueError("not a Codex agent's record")
+    if any(value is None for value in started) and any(value is not None for value in started):
+        raise ValueError("a run's session, pid and folder are set together")
+    if record.session_id is not None and not SESSION_ID.fullmatch(record.session_id):
+        raise ValueError("malformed session id")
+    if run.pid is not None and (type(run.pid) is not int or run.pid <= 0):
+        raise ValueError("malformed pid")
+    if run.run_directory is not None and not run.run_directory.is_absolute():
+        raise ValueError("paths must be absolute")

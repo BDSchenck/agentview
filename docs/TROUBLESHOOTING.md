@@ -31,9 +31,15 @@
 - **spawn says the launch is unconfirmed**: the worktree and its record were kept. Check
   `claude agents` and the readout before trying again, so you don't start a second copy.
   `agentview close <name> --repo . --merged-into <base>` cleans up an unused worktree.
+- **spawn or send says Codex is not signed in, or has reached its usage limit**: run `codex login`, or
+  wait for the limit to reset, then repeat the command. A failed spawn removes its untouched worktree.
+- **A Codex agent cannot write somewhere**: its sandbox covers its worktree and temporary folders only.
+  Start it with `--no-sandbox` if the task needs more.
+- **send or close says a Codex agent is still running or open**: wait for it (`agentview wait <name>
+  --repo .`), or quit the `codex` that has its session open.
 - **close refuses**: it says why, normally before stopping anything (if the worktree changed
   during shutdown, the agent is stopped but the worktree is kept, and `completed` says so).
   Wait for a busy agent, answer one that needs you (`claude attach <id>`), commit or remove
   stray files, or merge the work first.
-- **"another agentview spawn or close is running"**: they run one at a time, and each waits up
+- **"another agentview spawn, send or close is running"**: they run one at a time, and each waits up
   to two minutes for its turn. If none is running, delete the lock file the message names.

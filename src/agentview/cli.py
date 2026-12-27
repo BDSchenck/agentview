@@ -1,4 +1,5 @@
-"""Command-line entry point: ``agentview``, ``agentview manager``, ``spawn``, ``close``, ``log``."""
+"""Command-line entry point: ``agentview``, ``agentview manager``, ``spawn``, ``send``, ``wait``,
+``close`` and ``log``."""
 
 from __future__ import annotations
 
@@ -22,8 +23,9 @@ from rich.live import Live
 from rich.text import Text
 
 from agentview import __version__
+from agentview.managed import ManagedStore, codex_names, managed_directory
 from agentview.model import Agent, Snapshot, snapshot_to_dict
-from agentview.paths import claude_home, codex_home, configured_roots, sanitize_display
+from agentview.paths import claude_home, codex_home, configured_roots, is_dir, sanitize_display
 from agentview.render import render_layout, render_snapshot
 from agentview.snapshot import SnapshotBuilder
 from agentview.sources.codex import CodexReader
@@ -57,7 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Subcommands: 'agentview manager' starts the agentmanager companion session; "
             "'agentview spawn' and 'agentview close' start and close agents in worktrees of "
-            "their own; 'agentview log' shows what they did. Add --help to any of them."
+            "their own; 'agentview send' gives a Codex agent more work; 'agentview wait' waits for "
+            "an agent; 'agentview log' shows what was done. Add --help to any of them."
         ),
     )
     mode = parser.add_mutually_exclusive_group()
@@ -181,7 +184,8 @@ def _readout(snapshot: Snapshot, width: int, height: int, view: View) -> Screen:
 
 
 def attach_command(agent: Agent, claude: str | None = None) -> list[str] | str:
-    """``claude attach <job id>`` for a background agent, or why its session can't be opened."""
+    """``claude attach <job id>`` for a background agent, or ``codex resume <id>`` for a Codex one
+    that has finished; or why its session can't be opened."""
     from agentview.manager import batch_file_unsafe
     from agentview.snapshot import MANAGER_NAME
 
@@ -189,6 +193,8 @@ def attach_command(agent: Agent, claude: str | None = None) -> list[str] | str:
         if agent.name == MANAGER_NAME:
             return "agentmanager is already open in its own pane"
         return f"{agent.name} is not a background agent: switch to its own terminal"
+    if agent.provider == "codex":
+        return _resume_command(agent)
     # One whose process Claude Code ended is still in its job list, and attach restarts it.
     if agent.status == "dead" and agent.job_state is None:
         return f"{agent.name} has ended"
@@ -205,6 +211,27 @@ def attach_command(agent: Agent, claude: str | None = None) -> list[str] | str:
     if batch_file_unsafe([found]):
         return "claude resolves to a batch file; run claude attach yourself"
     return [found, "attach", job]
+
+
+def _resume_command(agent: Agent) -> list[str] | str:
+    """Codex can open a session only once no process is writing it."""
+    from agentview.codex import open_command
+    from agentview.manager import batch_file_unsafe
+
+    if agent.status == "busy":
+        return f"{agent.name} is still running: a running codex exec cannot be opened"
+    if agent.liveness == "alive":
+        return f"{agent.name} is already open in another Codex process"
+    if agent.liveness != "dead":
+        return f"cannot tell whether {agent.name} is still running, so it was not opened"
+    found = shutil.which("codex")
+    if found is None:
+        return "codex is not on PATH"
+    folder = agent.cwd if is_dir(agent.cwd) else None
+    command = open_command(agent.id, executable=found, folder=folder)
+    if batch_file_unsafe(command):
+        return "codex resolves to a batch file; run codex resume yourself"
+    return command
 
 
 def _move(order: list[str], selected: str | None, step: int) -> str | None:
@@ -224,12 +251,13 @@ def _run_attached(command: list[str]) -> str | None:
     Returns a short message when it could not start or ended with an error."""
     from agentview.manager import _wait
 
+    what = "codex resume" if "resume" in command[1:2] else "claude attach"
     try:
         process = subprocess.Popen(command)
     except OSError as error:
-        return f"could not start claude attach: {error.strerror or error}"
+        return f"could not start {what}: {error.strerror or error}"
     code = _wait(process)
-    return None if code in (0, 130) else f"claude attach ended with exit code {code}"
+    return None if code in (0, 130) else f"{what} ended with exit code {code}"
 
 
 def run_watch(
@@ -242,7 +270,7 @@ def run_watch(
     """Full-screen loop: collect on a background thread, render and read keys on the main one.
 
     Up/down (or j/k) and clicks move the highlight; Enter, or clicking an agent's row, opens
-    its session in this terminal (``claude attach``) and the readout returns when it ends.
+    its session in this terminal (:func:`attach_command`) and the readout returns when it ends.
     """
     from agentview.keys import KeyReader
 
@@ -474,6 +502,14 @@ def main(argv: list[str] | None = None) -> int:
         from agentview.lifecycle import main as lifecycle_main
 
         return lifecycle_main("spawn" if argv[0] == "spawn" else "close", argv[1:])
+    if argv and argv[0] == "send":
+        from agentview.followup import send_main
+
+        return send_main(argv[1:])
+    if argv and argv[0] == "wait":
+        from agentview.followup import wait_main
+
+        return wait_main(argv[1:])
     if argv and argv[0] == "log":
         from agentview.history import main as log_main
 
@@ -492,12 +528,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.demo:
         return run_demo(args, console)
 
+    store = ManagedStore(managed_directory(claude_home()))
     builder = SnapshotBuilder(
         claude_home=claude_home(),
         roots=configured_roots(args.root, cwd=Path.cwd()),
         include_all=args.all,
         jobs=JobReader(),
         codex=CodexReader(codex_home()),
+        codex_names=lambda: codex_names(store),
     )
 
     def collect(refresh_all: bool) -> Snapshot:

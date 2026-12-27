@@ -90,6 +90,11 @@ class WriterLocks:
         self._held: dict[tuple[int, int, int], int] | None = None  # device and inode -> pid
         self.refresh()
 
+    @property
+    def available(self) -> bool:
+        """Whether this system says which locks are held at all."""
+        return self._held is not None and sys.platform != "win32"
+
     def refresh(self) -> None:
         try:
             text = self._source.read_text(encoding="ascii", errors="replace")
@@ -126,13 +131,17 @@ class WriterLocks:
             return "unknown", None
         return "dead", None
 
-    def held(self) -> set[str]:
+    def seen(self) -> set[str]:
+        """The sessions that have a lock file, held or not."""
         try:
             names = os.listdir(self.directory)
         except OSError:
             return set()
         ids = {n[: -len(".lock")] for n in names if n.endswith(".lock")}
-        return {i for i in ids if THREAD_ID.fullmatch(i) and self.state(i)[0] == "alive"}
+        return {i for i in ids if THREAD_ID.fullmatch(i)}
+
+    def held(self) -> set[str]:
+        return {i for i in self.seen() if self.state(i)[0] == "alive"}
 
 
 # --------------------------------------------------------------------------- interpretation
@@ -224,6 +233,14 @@ class CodexSession:
             status_text=self.summary.doing or "working",
             last_activity_at=self.summary.latest_at or self.updated_at,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class Occupant:
+    """A Codex session that is, or may be, running."""
+
+    thread_id: str
+    places: tuple[Path, ...]  # where it was started and where it last worked; () if unknown
 
 
 def failure_reason(message: str, info: Any = None) -> str:
@@ -595,6 +612,38 @@ class CodexReader:
         notice = f"skipped {odd} Codex session(s) in a format agentview does not understand"
         return listed + children, (notice,) if odd else ()
 
+    def occupants(self, now: datetime) -> list[Occupant]:
+        """Every session of any kind that is, or may be, running, and where it works. For close,
+        which must know: one whose place cannot be read is listed without any.
+
+        Where the system does not list locks, only sessions in the middle of a turn are found."""
+        self.locks.refresh()
+        known = self.locks.available
+        maybe: set[str] = set()
+        if known:
+            maybe = {i for i in self.locks.seen() if self.locks.state(i)[0] != "dead"}
+        paths = self._find(now, maybe)
+        found = [Occupant(i, _process_folder(self.locks.state(i)[1])) for i in maybe - paths.keys()]
+        for thread_id, path in paths.items():
+            if self.locks.state(thread_id)[0] == "dead":
+                continue
+            rollout = _Rollout(path)
+            self._read_head(rollout)
+            if rollout.meta is None:
+                if known:
+                    found.append(Occupant(thread_id, ()))
+                continue
+            session = self._judge(rollout, rollout.meta)
+            if known or session.state == "unknown":
+                last = session.summary.latest_cwd
+                found.append(Occupant(thread_id, (rollout.meta.cwd, *([last] if last else []))))
+        return found
+
+    def find(self, thread_id: str, now: datetime) -> CodexSession | None:
+        """One session as it stands now, or ``None`` when its file is missing or not understood."""
+        sessions, _ = self.read(now, requested=(thread_id,))
+        return next((s for s in sessions if s.meta.thread_id == thread_id), None)
+
     # ---------------------------------------------------------------- finding files
 
     def _find(self, now: datetime, requested: Collection[str]) -> dict[str, Path]:
@@ -666,7 +715,7 @@ class CodexReader:
         if liveness == "alive":
             return True
         if meta.kind == "exec":  # there may be work to review
-            return in_linked_worktree(meta.cwd)
+            return in_linked_worktree(meta.cwd, by=_modified(rollout))
         return liveness == "unknown" and now - _modified(rollout) <= UNPROVEN_RECENT
 
     # ---------------------------------------------------------------- reading files
@@ -804,6 +853,14 @@ class CodexReader:
                 closing_text=error or fold.closing,
             ),
         )
+
+
+def _process_folder(pid: int | None) -> tuple[Path, ...]:
+    """Where a session that has recorded nothing yet was started: its process's folder."""
+    try:
+        return (Path(os.readlink(f"/proc/{pid}/cwd")),) if pid else ()
+    except OSError:
+        return ()
 
 
 def subagent_running(session: CodexSession, now: datetime) -> bool:

@@ -409,6 +409,8 @@ def worktree(tmp_path: Path, git_env: None) -> Path:
     repo = init_repo(tmp_path / "harbor")
     path = tmp_path / "harbor-api"
     git(repo, "worktree", "add", "-q", "-b", "agentview/api", str(path))
+    made = (NOW - timedelta(days=1)).timestamp()
+    os.utime(path / ".git", (made, made))
     return path
 
 
@@ -469,3 +471,30 @@ def test_an_unknown_state_is_shown_as_such(cx: Codex, claude_home: Path, worktre
     cx.rollout(1, worktree, event("turn_begun_v2"))
     (agent,) = build(cx, claude_home).agents
     assert (agent.status, agent.status_text, agent.outcome) == ("unknown", "status unknown", None)
+
+
+@posix_only
+def test_a_busy_subagent_keeps_its_agent_from_being_quiet(
+    cx: Codex, claude_home: Path, worktree: Path
+) -> None:
+    old = NOW - timedelta(minutes=30)
+    cx.rollout(
+        1, worktree, started(at=old), call("wait_agent", {}) | {"timestamp": iso(old)}, at=old
+    )
+    cx.lock(1)
+    (agent,) = build(cx, claude_home).agents
+    assert agent.quiet_since == old
+    parent = {"subagent": {"thread_spawn": {"parent_thread_id": TID.format(1), "depth": 1}}}
+    cx.rollout(2, worktree, started(), completed(), source=parent)
+    (agent,) = build(cx, claude_home).agents
+    assert agent.quiet_since == NOW
+
+
+def test_a_run_of_a_removed_worktree_is_not_shown_in_its_successor(
+    cx: Codex, claude_home: Path, worktree: Path
+) -> None:
+    cx.rollout(1, worktree, started(), completed())
+    assert len(build(cx, claude_home).agents) == 1
+    later = (NOW + timedelta(minutes=1)).timestamp()
+    os.utime(worktree / ".git", (later, later))
+    assert build(cx, claude_home).agents == ()

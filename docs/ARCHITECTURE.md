@@ -3,9 +3,9 @@
 The readout is a read-only observer. It never writes to Claude Code's files or to any
 repository, and it has no daemon. Every frame is one pass of *read → join → render*.
 
-Two explicit commands, `agentview spawn` and `agentview close`, form a separate control path
+Three explicit commands, `agentview spawn`, `send` and `close`, form a separate control path
 (see [Spawn and close](#spawn-and-close)). They change things only through Claude Code's own
-background-agent commands and plain, unforced Git operations, and the readout never calls them.
+background-agent commands, `codex exec` and plain, unforced Git operations, and the readout never calls them.
 
 ```mermaid
 flowchart LR
@@ -41,7 +41,9 @@ flowchart LR
 | `claude.py` | The adapter for `claude --bg`, `claude agents --json --all`, `claude stop` and `claude rm`. |
 | `git_control.py` | Fresh, uncached Git checks and the only Git changes: `worktree add -b`, `worktree remove`, `branch -d`. |
 | `managed.py` | One small record per spawned agent, and the lifecycle lock. |
-| `history.py` | The history of spawn and close, and `agentview log`. |
+| `followup.py` | `agentview send` (Codex agents) and `agentview wait` (both kinds). |
+| `codex.py` | The adapter for `codex exec`: permissions, launch, resume and the output folder. |
+| `history.py` | The history of spawn, send and close, and `agentview log`. |
 | `demo/` | The synthetic world and its 26-second timeline. |
 | `colors.py` | Eight agent colours and six repository colours. That's the whole colour system. |
 
@@ -161,14 +163,14 @@ agentview looks for it in Linux's `/proc/locks` instead. Elsewhere it cannot be 
 record that it waits for an approval, so such a conversation reads as working.
 
 Listed are all running sessions, and `codex exec` runs written to in the last 7 days whose folder is in
-a linked worktree that still exists. Subagents have files of their own and are shown under the session
+a linked worktree that still exists and is no newer than they are. Subagents have files of their own and are shown under the session
 that started them. Codex's tokens and tool calls are not part of TODAY.
 
 `codex.py` runs `codex exec` detached, with its output in a private folder under
 `~/.agentview/codex/`. Its default permission profile lets commands write the worktree, the temporary
 folders and the parts of the repository's Git folder that a commit needs, with network access. It is a
 guard against accidents, not a wall: commands can still read the user's files and reach local services.
-No command uses it yet.
+`agentview spawn` and `send` use it (see [Codex agents](#codex-agents)).
 
 ## TODAY
 
@@ -389,7 +391,8 @@ nothing to stop, and makes every other check. If the process ends just before `c
 which fails on an exited job, close reads the list again and carries on only if the job is no
 longer running.
 
-Nothing in the control path signals an agent's process, or uses `--force`, `-D`, `reset`,
+The control path never signals an agent that is at work (a Codex launch that fails or is interrupted
+before spawn has reported it is ended), and never uses `--force`, `-D`, `reset`,
 `clean` or Claude Code's discard flags. (A `git` or `claude` command agentview started itself
 that exceeds its timeout is ended by Python, and the step is reported as unconfirmed.) Each
 command prints one JSON object with `--json`:
@@ -398,6 +401,8 @@ command prints one JSON object with `--json`:
 schema_version, command, ok, agent{session_id, job_id, name, repo, worktree, branch, base},
 completed[], remaining[], attach_command, error{code, message, hint}
 ```
+
+`agent` also has `provider`, and for a Codex agent `sandbox`, `pid` and `run_directory`.
 
 `--task-file` reads the task as bytes, from a file or standard input, and decodes them as UTF-8
 without changing line ends or anything else.
@@ -411,9 +416,33 @@ Records live in `~/.agentview/managed/<digest of the Claude home>/`, one JSON fi
 written atomically and validated on every read; a record is evidence of ownership, and every
 location in it is re-derived and checked against Git before use.
 
+### Codex agents
+
+`spawn --agent codex` makes the same checks and takes the same steps, except that the launch is
+`CodexClient.launch`, which returns once `codex exec` has named its session and its turn is under way.
+It needs `/proc/locks`, and `claude` to see who else is in a worktree. The record gets one more key,
+`codex{sandbox, pid, process_start, run_directory}`; the session id is Codex's and `job_id` is null.
+Records without that key are Claude Code agents'. A launch that failed is undone as above.
+
+`send` takes the lifecycle lock, requires that the recorded process has ended and that nobody holds
+the session's lock, runs `codex exec … resume <id>` with the recorded sandbox choice, saves the new
+process and deletes the output of the run before.
+
+`close` requires that the recorded process has ended, that the session's lock is not held, and that
+its last turn is over: finished, failed, interrupted, or cut short because the process was killed. A
+session whose file is missing or not understood refuses. There is nothing to stop or remove from a
+list, so it goes on with the Git steps, repeating every check before the removal, and then deletes
+the run's three output files if their folder is directly inside `~/.agentview/codex/`.
+
+For agents of both kinds, close also refuses while another Codex session that holds its lock was
+started or last worked in the worktree, or works in a folder that cannot be told.
+
+`wait` reads only: every 3 seconds the record and then the registry and `claude agents` (Claude Code), or
+the process, the lock and the session file (Codex). It takes no lock and leaves no history.
+
 ### History
 
-Every spawn and close whose arguments could be parsed appends one JSON line to
+Every spawn, send and close whose arguments could be parsed appends one JSON line to
 `~/.agentview/history/<digest of the Claude home>.jsonl` when it ends:
 
 ```text
