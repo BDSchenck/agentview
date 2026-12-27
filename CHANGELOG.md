@@ -11,6 +11,17 @@
   worktree exists; Enter reopens them.
 - The header starts with what needs you, and AGENTS is ordered the same way. ACTIVITY gives way
   when height is tight.
+- An agent that needs you shows for how long (`needs you 6h`), and a busy one with no recorded
+  activity for over 10 minutes, its subagents' included, shows `quiet 25m`.
+- The header also counts ended agents that left a loose end (`2 to check`: uncommitted work, stopped,
+  or nothing to merge) and merged ones (`1 to close`). It no longer counts agentmanager as working.
+- A stopped or failed agent says when its worktree still holds unmerged commits or uncommitted work.
+- ACTIVITY and `activity[].target` leave out a leading `cd PATH &&`, so the real command shows. A
+  subagent's own name is shown when there is no room for its parent's too.
+- In `--watch`, AGENTS scrolls with the selection, so every agent can be reached on a small screen,
+  and WORKTREES gives up its lines before any agent is hidden.
+- `--json` adds `quiet_since` to agents. `status_since` is `null` for an agent that needs you when the
+  time it began to wait is not known.
 - `--json` adds `job_state`, `outcome`, `outcome_text`, `task` and `result` to agents, and
   `unmerged` and `merged` to worktrees. `pid` is `null` for an agent whose process has ended.
 - `agentview spawn` takes `--model` and `--effort` and passes them to Claude Code. The JSON result

@@ -9,6 +9,28 @@ Claude Code (in v2.1.332, Ctrl+Z leaves it running and brings the readout back).
 in a terminal of its own. Clicks need a terminal that reports them (Windows Terminal, iTerm2,
 most Linux terminals, tmux).
 
+When there are more agents than lines, AGENTS scrolls with the highlight and says how many are
+above and below. Esc removes the highlight and returns to the most urgent ones.
+
+## Reading the header and the statuses
+
+The header counts what wants you, most urgent first. AGENTS is in the same order, after
+agentmanager:
+
+| Header | Agents |
+|---|---|
+| `need you` | waiting for an answer or an approval |
+| `failed` | ended with an error |
+| `ready to review` | ended with committed, unmerged work |
+| `to check` | ended with uncommitted work, stopped, or ended with nothing to merge |
+| `working` | busy, or between steps; agentmanager itself is not counted |
+| `to close` | merged, so `agentview close` can remove them |
+
+`needs you 6h` is the time since the agent began to wait. `quiet 25m` marks a busy agent when
+neither it nor its subagents have recorded anything for over 10 minutes. That is not necessarily a
+problem: a long build or test run is just as silent. A stopped or failed agent also says when its
+worktree still holds unmerged commits or uncommitted work.
+
 ## Choosing what is shown
 
 `--root` can be repeated, or set once with `AGENTVIEW_ROOTS` (`os.pathsep`-separated).

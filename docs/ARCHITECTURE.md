@@ -54,11 +54,19 @@ transcript file), a positive 32-bit PID and an absolute cwd, and files over 64 K
 `jobId`); `--all` adds other kinds and dead ones. A session whose registry name is
 `agentmanager` is listed first; that is presentation only and grants nothing.
 
-AGENTS is ordered by what wants the user: agentmanager, needs you, failed, ready to review, working,
-then the rest. The header starts with the same counts (`attention()` in `model.py` decides both).
+AGENTS is ordered by what wants the user: agentmanager, needs you, failed, ready to review, to check
+(ended with uncommitted work, stopped, or nothing to merge), working, to close (merged), then the rest.
+The header starts with the same counts (`attention()` in `model.py` decides both), except that
+agentmanager is not counted as working.
 
 Status mapping: `waiting` → **needs you**; `idle` → *idle Nm*; `busy` → the phrase inferred
 from the transcript (or *working*).
+
+**Times.** *needs you 6h* counts from the registry's `statusUpdatedAt`, never from `updatedAt`, or, for
+an agent whose process has ended, from its last transcript record; without either no time is shown.
+*quiet 25m* counts from `quiet_since`: the newest of a busy session's last transcript record, its
+last status change and the last write to any of its subagents' transcripts. Without a dated
+transcript record it is `null`, because silence cannot be told from a file that cannot be read.
 
 ## Background agents
 
@@ -193,7 +201,9 @@ appears or disappears on the next frame instead of after the 10-second discovery
 In watch mode, when everything does not fit, WORKTREES goes to one line each first, and ACTIVITY
 shrinks, down to one line, so that each agent keeps the line that matters most: its question, its
 report or its latest prompt. After that the most urgent agents keep theirs. ACTIVITY's rule says how
-many calls are left out when there is no line for it.
+many calls are left out when there is no line for it. WORKTREES gives up its lines, down to one, before
+any agent is hidden. If they still do not all fit, AGENTS shows the most urgent, or scrolls to the
+selected one, moving as little as possible from the frame before (`top`).
 
 ## JSON schema (v1)
 
@@ -201,14 +211,14 @@ many calls are left out when there is no line for it.
 are UTC RFC 3339 with milliseconds (`2026-01-15T12:00:32.000Z`), path fields (`cwd`, `path`)
 use `/`, and values that couldn't be measured are `null` (never `0`). For file tools,
 `activity[].target` is the path exactly as the tool received it (a Windows path keeps its `\`);
-other targets are sanitised and shortened for display. `relative_target` uses `/`.
+other targets are sanitised and shortened for display, and a shell command's leading `cd PATH` is left out. `relative_target` uses `/`.
 
 ```text
 Snapshot  schema_version, generated_at, demo, agents[], activity[], repos[], today, notices[]
 Agent     id, pid (null once its process has ended), name, color, kind, liveness, status, status_text, status_since, waiting_for,
           cwd, repo_id, worktree_id, latest_prompt, latest_prompt_at, last_activity_at,
           started_at, subagents[], context_tokens, job_id, job_state, outcome, outcome_text,
-          task, result
+          task, result, quiet_since
 Subagent  id, parent_session_id, name, description, agent_type, spawn_depth, cwd, worktree_id,
           status_text, last_activity_at
 Activity  id, session_id, subagent_id, timestamp, agent_name, agent_color, tool, target,
