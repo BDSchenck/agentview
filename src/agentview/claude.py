@@ -41,6 +41,7 @@ POLL_INTERVAL = 0.5
 _LAUNCHED = re.compile(r"^backgrounded\s+\S\s+([0-9a-f]{8})\s+\S\s+(\S+)\s*$", re.MULTILINE)
 _UNTRUSTED = "Workspace not trusted"
 MAX_REASON = 300  # characters of Claude Code's own error text to pass on
+CHECK_FIRST = "Check `claude agents` before retrying; do not start a second copy."
 # Error codes that mean `claude --bg` said that it failed and never said that it started anything.
 NOT_STARTED = frozenset({"workspace_untrusted", "launch_failed"})
 
@@ -163,6 +164,32 @@ def claude_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
     return {k: v for k, v in source.items() if not k.upper().startswith("GIT_")}
 
 
+def _launch_error(code: int, stdout: str, error_output: bytes, trust_dir: Path) -> ClaudeError:
+    """What a failed ``claude --bg`` means: not trusted, not started, or possibly started."""
+    stderr = error_output.decode("utf-8", errors="replace")
+    if _UNTRUSTED in stderr:
+        return ClaudeError(
+            EXIT_UNAVAILABLE,
+            "workspace_untrusted",
+            f"Claude Code does not trust {trust_dir} yet.",
+            f"Run `claude` once in {trust_dir} and accept the trust prompt, then retry.",
+        )
+    reason = sanitize_display(stderr, limit=MAX_REASON)
+    said = f" Claude Code said: {reason}" if reason else " Claude Code gave no reason."
+    if code < 0 or "backgrounded" in stdout:
+        # Ended by a signal, or after announcing a job: one may be running all the same.
+        return ClaudeError(
+            EXIT_FAILED,
+            "launch_unconfirmed",
+            "`claude --bg` failed, but it may have started the agent first. The worktree "
+            f"and its record were kept.{said}",
+            CHECK_FIRST,
+        )
+    return ClaudeError(
+        EXIT_FAILED, "launch_failed", f"`claude --bg` did not start the agent.{said}"
+    )
+
+
 class ClaudeClient:
     def __init__(
         self,
@@ -270,40 +297,19 @@ class ClaudeClient:
                     EXIT_FAILED,
                     "launch_unconfirmed",
                     "Launch outcome is unconfirmed. The worktree and its record were kept.",
-                    "Check `claude agents` before retrying; do not start a second copy.",
+                    CHECK_FIRST,
                 ) from exc
             raise
-        stderr = result.stderr.decode("utf-8", errors="replace")
         stdout = result.stdout.decode("utf-8", errors="replace")
         if result.returncode != 0:
-            reason = sanitize_display(stderr, limit=MAX_REASON)
-            if _UNTRUSTED in stderr:
-                raise ClaudeError(
-                    EXIT_UNAVAILABLE,
-                    "workspace_untrusted",
-                    f"Claude Code does not trust {trust_dir} yet.",
-                    f"Run `claude` once in {trust_dir} and accept the trust prompt, then retry.",
-                )
-            said = f" Claude Code said: {reason}" if reason else " Claude Code gave no reason."
-            if result.returncode < 0 or "backgrounded" in stdout:
-                # Ended by a signal, or after announcing a job: one may be running all the same.
-                raise ClaudeError(
-                    EXIT_FAILED,
-                    "launch_unconfirmed",
-                    "`claude --bg` failed, but it may have started the agent first. The worktree "
-                    f"and its record were kept.{said}",
-                    "Check `claude agents` before retrying; do not start a second copy.",
-                )
-            raise ClaudeError(
-                EXIT_FAILED, "launch_failed", f"`claude --bg` did not start the agent.{said}"
-            )
+            raise _launch_error(result.returncode, stdout, result.stderr, trust_dir)
         job_id = parse_launch(stdout, name)
         if job_id is None:
             raise ClaudeError(
                 EXIT_FAILED,
                 "launch_unconfirmed",
                 "`claude --bg` did not report a job id. The worktree and its record were kept.",
-                "Check `claude agents` before retrying; do not start a second copy.",
+                CHECK_FIRST,
             )
         return job_id
 
@@ -341,7 +347,7 @@ class ClaudeClient:
                 EXIT_FAILED,
                 "launch_unconfirmed",
                 f"Claude Code did not list job {job_id} as {name} in {cwd}.",
-                "Check `claude agents` before retrying; do not start a second copy.",
+                CHECK_FIRST,
             )
         return agent
 

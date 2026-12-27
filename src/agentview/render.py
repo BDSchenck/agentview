@@ -198,21 +198,15 @@ class _Renderer:
         width: int,
         height: int | None,
         watch: bool,
-        header: bool = True,
-        selected: str | None = None,
-        hint: str | None = None,
-        keys: bool = True,
-        top: str | None = None,
-    ) -> None:
-        self.snap = snapshot
-        self.width = width
-        self.height = height
-        self.watch = watch
-        self.show_header = header
-        self.selected = selected  # the highlighted agent's id
-        self.top = top  # the first agent of the last frame, where a scrolled list stays
-        self.hint = hint  # a short message in place of the key hint
-        self.keys = keys  # False when keys cannot be read: then only the exit key is shown
+        header: bool,
+        selected: str | None,
+        hint: str | None,
+        keys: bool,
+        top: str | None,
+    ) -> None:  # as in render_layout
+        self.snap, self.width, self.height, self.watch = snapshot, width, height, watch
+        self.show_header, self.hint, self.keys = header, hint, keys
+        self.selected, self.top = selected, top
         # id() of each agent's first line -> (that line, kept alive so the id stays unique, agent id)
         self.agent_lines: dict[int, tuple[Text, str]] = {}
         self.rows: dict[int, str] = {}  # after render: screen row -> agent id
@@ -233,8 +227,8 @@ class _Renderer:
         parts = [wants] if wants else []
         parts += [
             Text("agentview", style="bold"),
-            Text(f"{count} agent{'s' if count != 1 else ''}", style=DIM),
-            Text(f"{len(snap.repos)} repo{'s' if len(snap.repos) != 1 else ''}", style=DIM),
+            Text(_plural(count, "agent"), style=DIM),
+            Text(_plural(len(snap.repos), "repo"), style=DIM),
         ]
         tz = timezone.utc if snap.demo else None
         right = Text(snap.generated_at.astimezone(tz).strftime("%H:%M:%S"), style=DIM)
@@ -293,9 +287,7 @@ class _Renderer:
         calls = "calls" if narrow else "tool calls"
         # Totals cover every session active today, including agents that have since closed.
         when = "" if narrow else " today"
-        left = Text(
-            f"{t.agents} agent{'s' if t.agents != 1 else ''}{when} · {t.tool_calls} {calls}"
-        )
+        left = Text(f"{_plural(t.agents, 'agent')}{when} · {t.tool_calls} {calls}")
         right = Text(f"{format_count(t.tokens_in)} in / {format_count(t.tokens_out)} out")
         gap = self.width - left.cell_len - right.cell_len
         if gap < 2:
@@ -372,7 +364,7 @@ class _Renderer:
 
     def _ended_with(self, ended: str, commits: int, uncommitted: bool) -> str:
         """``stopped, 2 commits left``, in the most telling words that fit the status column."""
-        counted = f"{commits} commit{'s' if commits != 1 else ''}"
+        counted = _plural(commits, "commit")
         if commits and uncommitted:
             options = [f"{ended}, commits + changes"]
         elif commits:
@@ -394,7 +386,7 @@ class _Renderer:
             lines.append(Text("  reported: " + _safe(agent.result)))
         commits, uncommitted = self._left_behind(agent)
         if (commits or uncommitted) and not brief:  # briefly, the status says it
-            left = [f"{commits} unmerged commit{'s' if commits != 1 else ''}"] if commits else []
+            left = [_plural(commits, "unmerged commit")] if commits else []
             left += ["uncommitted work"] if uncommitted else []
             lines.append(Text("  left: " + ", ".join(left), style="yellow"))
         latest = agent.latest_prompt
@@ -532,55 +524,34 @@ class _Renderer:
         return parts
 
     def worktree_groups(self, compact: bool = False) -> list[list[Text]]:
-        lay = self.layout
-        one_line = compact or lay.graph == 0
+        one_line = compact or self.layout.graph == 0
         groups: list[list[Text]] = []
         for repo in self.snap.repos:
             heading = Text(_safe(repo.label), style=f"bold {repo.color}")
             trunk = f"  ·  trunk {_safe(repo.trunk)}" if repo.trunk else "  ·  no trunk"
             heading.append(trunk, style=DIM)
-            group = [_clip(heading, self.width)]
+            lines = [heading]
             for wt in repo.worktrees:
-                if wt.is_bare:
-                    group.append(_clip(Text("  bare repository", style=DIM), self.width))
-                    continue
-                label = _cell(_safe(wt.label), lay.label, repo.color)
-                branch = _cell(self._branch_text(wt), lay.branch, DIM)
-                if one_line:
-                    dirty = Text(
-                        f"~{self._num(wt.changed)} ?{self._num(wt.untracked)}",
-                        style="" if (wt.changed or wt.untracked) else DIM,
-                    )
-                    line = Text.assemble(
-                        "  ",
-                        label,
-                        " ",
-                        branch,
-                        " ",
-                        self._arrows(wt),
-                        " ",
-                        dirty,
-                        " ",
-                        self._markers(wt),
-                    )
-                    group.append(_clip(line, self.width))
-                    continue
-                top, bottom = branch_graph(wt.ahead, wt.behind, compact=self.width < WIDE)
-                row1 = Text.assemble(
-                    ("  " + top, DIM),
-                    "  ",
-                    label,
-                    "  ",
-                    branch,
-                    "  ",
-                    self._arrows(wt),
-                    "  ",
-                    self._markers(wt),
-                )
-                row2 = Text.assemble(("  " + bottom, DIM), "  ", self._details(wt))
-                group += [_clip(row1, self.width), _clip(row2, self.width)]
-            groups.append(group)
+                lines += self._worktree(repo, wt, one_line)
+            groups.append([_clip(line, self.width) for line in lines])
         return groups
+
+    def _worktree(self, repo: Repo, wt: Worktree, one_line: bool) -> list[Text]:
+        if wt.is_bare:
+            return [Text("  bare repository", style=DIM)]
+        label = _cell(_safe(wt.label), self.layout.label, repo.color)
+        branch = _cell(self._branch_text(wt), self.layout.branch, DIM)
+        cells = [label, branch, self._arrows(wt)]
+        if one_line:
+            dirty = f"~{self._num(wt.changed)} ?{self._num(wt.untracked)}"
+            cells.append(Text(dirty, style="" if (wt.changed or wt.untracked) else DIM))
+            return [Text.assemble("  ", Text(" ").join([*cells, self._markers(wt)]))]
+        top, bottom = branch_graph(wt.ahead, wt.behind, compact=self.width < WIDE)
+        graph = Text("  " + top, style=DIM)
+        return [
+            Text("  ").join([graph, *cells, self._markers(wt)]),
+            Text.assemble(("  " + bottom, DIM), "  ", self._details(wt)),
+        ]
 
     # ---------------------------------------------------------------- assembly
 
@@ -598,46 +569,17 @@ class _Renderer:
         notice = self.notice()
         if notice is not None:
             header.append(notice)
-
-        agent_groups = self.agent_groups()
-        tree_groups = self.worktree_groups()
-        act_total = len(self.snap.activity)
-        act_rows = min(act_total, self.layout.act_rows)
         roomy = self.height is None or self.height >= ROOMY_HEIGHT
-        more_calls = False
-
+        available = None
         if self.height is not None:
             # Fixed lines: a rule (and a blank line when roomy) per section, plus the TODAY line.
             fixed = len(header) + 4 * (2 if roomy else 1) + 1 - (0 if header or not roomy else 1)
             available = self.height - fixed
             if available < 3:  # AGENTS, ACTIVITY and WORKTREES need a line each
                 return self._too_small()
-            act_rows = min(act_total, self.layout.act_rows, max(1, available // 5))
-            act_rows = self._activity_rows(act_rows, available, agent_groups, tree_groups)
-            more_calls = act_total > act_rows > 1 and available - act_rows - 1 >= 2
-            available -= max(act_rows, 1) + (1 if more_calls else 0)
-            agent_lines, tree_lines = self._fit(agent_groups, tree_groups, available)
-        else:
-            agent_lines = [line for g in agent_groups for line in g]
-            tree_lines = [line for g in tree_groups for line in g]
-
-        if not self.snap.agents:
-            agent_lines = [Text("no agents running — try agentview --demo", style=DIM)]
-        activity = self.activity_lines(act_rows) or [Text("no recent tool calls", style=DIM)]
-        activity_title = "ACTIVITY"
-        if self.height is not None and act_total > act_rows and not more_calls:
-            activity_title += f" · {act_total - act_rows} more calls"  # no line to spare for it
-        if more_calls:
-            activity.append(Text(f"… {act_total - act_rows} more calls", style=DIM))
-        if not self.snap.repos:
-            tree_lines = [Text("no repositories found — add --root DIR", style=DIM)]
 
         lines: list[Text] = [*header]
-        for title, body in (
-            ("AGENTS", agent_lines),
-            (activity_title, activity),
-            ("WORKTREES", tree_lines),
-        ):
+        for title, body in self._sections(available):
             if roomy and lines:
                 lines.append(Text(""))
             lines += [_rule(title, self.width), *body]
@@ -652,6 +594,31 @@ class _Renderer:
             if id(line) in self.agent_lines and self.agent_lines[id(line)][0] is line
         }
         return Group(*lines, *footer)
+
+    def _sections(self, available: int | None) -> list[tuple[str, list[Text]]]:
+        """AGENTS, ACTIVITY and WORKTREES, which share ``available`` lines if that is limited."""
+        agents, trees = self.agent_groups(), self.worktree_groups()
+        calls = len(self.snap.activity)
+        shown = min(calls, self.layout.act_rows)
+        activity_title, more = "ACTIVITY", False
+        if available is None:
+            agent_lines, tree_lines = _lines(agents), _lines(trees)
+        else:
+            shown = min(shown, max(1, available // 5))
+            shown = self._activity_rows(shown, available, agents, trees)
+            more = calls > shown > 1 and available - shown - 1 >= 2
+            if calls > shown and not more:  # no line to spare for it
+                activity_title += f" · {calls - shown} more calls"
+            available -= max(shown, 1) + (1 if more else 0)
+            agent_lines, tree_lines = self._fit(agents, trees, available)
+        activity = self.activity_lines(shown) or [Text("no recent tool calls", style=DIM)]
+        if more:
+            activity.append(Text(f"… {calls - shown} more calls", style=DIM))
+        if not self.snap.agents:
+            agent_lines = [Text("no agents running — try agentview --demo", style=DIM)]
+        if not self.snap.repos:
+            tree_lines = [Text("no repositories found — add --root DIR", style=DIM)]
+        return [("AGENTS", agent_lines), (activity_title, activity), ("WORKTREES", tree_lines)]
 
     def _activity_rows(
         self, rows: int, available: int, agents: list[list[Text]], trees: list[list[Text]]
@@ -694,7 +661,7 @@ class _Renderer:
         if _size(agents) > agent_budget:  # not even a line each
             agent_lines = self._scrolled([group[0] for group in agents], agent_budget)
         else:
-            agent_lines = [line for group in agents for line in group]
+            agent_lines = _lines(agents)
         tree_lines = _take(trees, available - max(len(agent_lines), 1), "repos")
         return agent_lines, tree_lines
 
@@ -725,6 +692,14 @@ class _Renderer:
         return shown
 
 
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def _lines(groups: list[list[Text]]) -> list[Text]:
+    return [line for group in groups for line in group]
+
+
 def _size(groups: list[list[Text]]) -> int:
     return max(sum(len(g) for g in groups), 1)  # an empty section still shows one line
 
@@ -738,7 +713,7 @@ def _take(groups: list[list[Text]], budget: int, noun: str) -> list[Text]:
     """At most ``budget`` lines: whole groups, then a ``… N more`` line if any were cut."""
     total = sum(len(g) for g in groups)
     if total <= budget:
-        return [line for g in groups for line in g]
+        return _lines(groups)
     lines: list[Text] = []
     shown = 0
     for group in groups:
@@ -757,37 +732,10 @@ def _take(groups: list[list[Text]], budget: int, noun: str) -> list[Text]:
 
 
 def render_snapshot(
-    snapshot: Snapshot,
-    *,
-    width: int,
-    height: int | None = None,
-    watch: bool = False,
-    header: bool = True,
-    selected: str | None = None,
-    hint: str | None = None,
-    keys: bool = True,
-    top: str | None = None,
+    snapshot: Snapshot, *, width: int, height: int | None = None, watch: bool = False
 ) -> RenderableType:
-    """Render a snapshot for a terminal ``width`` columns wide.
-
-    With ``height`` set (watch mode and the demo recorder) the output is clipped to fit and
-    TODAY is pinned to the bottom row. ``header=False`` drops the summary line, as the
-    side-by-side demo does, so AGENTS comes first. ``selected`` highlights one agent's row and
-    ``hint`` replaces the key hint (watch mode) with a short message. When there are more agents
-    than lines, the list scrolls to the selected one; ``top`` is the first agent the last frame
-    showed, so that it scrolls no further than it must.
-    """
-    return render_layout(
-        snapshot,
-        width=width,
-        height=height,
-        watch=watch,
-        header=header,
-        selected=selected,
-        hint=hint,
-        keys=keys,
-        top=top,
-    )[0]
+    """:func:`render_layout` for those who only show it."""
+    return render_layout(snapshot, width=width, height=height, watch=watch)[0]
 
 
 def render_layout(
@@ -802,7 +750,15 @@ def render_layout(
     keys: bool = True,
     top: str | None = None,
 ) -> tuple[RenderableType, dict[int, str]]:
-    """:func:`render_snapshot`, plus which row (0-based) shows which agent, for clicks."""
+    """Render a snapshot for a terminal ``width`` columns wide. Also says which row (0-based) shows
+    which agent, for clicks.
+
+    With ``height`` set (watch mode and the demo recorder) the output is clipped to fit and TODAY
+    is pinned to the bottom row. ``header=False`` drops the summary line, as the side-by-side demo
+    does, so AGENTS comes first. ``selected`` is the id of the highlighted agent. When there are
+    more agents than lines the list scrolls to it; ``top`` is the first agent the last frame
+    showed, so that it scrolls no further than it must. In watch mode ``hint`` replaces the key hint
+    with a short message, and ``keys=False`` says that keys cannot be read: only the exit key is shown.
+    """
     renderer = _Renderer(snapshot, width, height, watch, header, selected, hint, keys, top)
-    renderable = renderer.render()
-    return renderable, renderer.rows
+    return renderer.render(), renderer.rows
