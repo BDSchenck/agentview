@@ -86,12 +86,6 @@ def test_command_bypasses_permissions_unless_asked() -> None:
     )
 
 
-def test_model_and_effort_are_passed_before_the_task() -> None:
-    assert ClaudeClient("claude").background_command(
-        "api", "t", ask_permissions=True, model="opus", effort="high"
-    ) == ["claude", "--bg", "-n", "api", "--model", "opus", "--effort", "high", "t"]
-
-
 @pytest.mark.parametrize(
     "model",
     [
@@ -208,3 +202,10 @@ def test_stop_that_never_lands_is_reported() -> None:
 def test_environment_drops_git_variables() -> None:
     env = claude_environment({"GIT_DIR": "x", "git_trace": "1", "PATH": "p", "CLAUDECODE": "1"})
     assert env == {"PATH": "p", "CLAUDECODE": "1"}
+
+
+def test_a_jobs_relative_folder_is_unknown() -> None:
+    from agentview.claude import parse_inventory
+
+    row = {"id": "0000000a", "kind": "background", "cwd": "somewhere", "pid": 1}
+    assert parse_inventory(json.dumps([row]).encode())[0].cwd is None

@@ -14,16 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from agentview import cli, followup, history, lifecycle, managed
+from agentview import cli, close, commands, followup, history, lifecycle, managed
 from agentview.claude import ClaudeError
 from agentview.codex import CodexClient, is_running, remove_run
 from agentview.demo.world import _remove_tree
-from agentview.lifecycle import EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE
+from agentview.errors import EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE
 from agentview.managed import ManagedStore, RecordError, codex_names
 from agentview.sources.codex import CodexReader, Occupant
 from conftest import commit_file, git, write_session
-from fakecodex import SESSION
-from test_lifecycle import Rig
+from fakecodex import SESSION, install
+from rig import Rig
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Codex agents are Linux-only")
 OTHER = "01a00000-0000-7000-8000-0000000000ff"
@@ -36,16 +36,12 @@ class CodexRig(Rig):
         self.codex_home.mkdir()
         self.log = root / "codex.log"
         self.runs = root / "runs"
-        executable = root / "codex"
-        script = Path(__file__).with_name("fakecodex.py")
-        executable.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
-        executable.chmod(0o755)
         env = {
             **os.environ,
             "CODEX_HOME": str(self.codex_home),
             "FAKE_CODEX_LOG": str(self.log),
         }
-        self.codex = CodexClient(str(executable), env=env, runs=self.runs, settle=0.2)
+        self.codex = CodexClient(str(install(root / "codex")), env=env, runs=self.runs, settle=0.2)
 
     def sessions(self) -> CodexReader:
         return CodexReader(self.codex_home)
@@ -55,7 +51,7 @@ class CodexRig(Rig):
         return super().spawn(name, task, **kw)
 
     def close(self, selector: str = "api", merged_into: str = "main") -> lifecycle.Outcome:
-        return lifecycle.close(
+        return close.close(
             selector,
             repo=self.repo,
             merged_into=merged_into,
@@ -381,7 +377,7 @@ def test_waiting_that_fails_is_not_the_agent_failing(
     def unreadable(*args: object, **kwargs: object) -> None:
         raise ClaudeError(1, "list_failed", "`claude agents` failed")
 
-    monkeypatch.setattr(followup, "wait", unreadable)
+    monkeypatch.setattr(commands, "wait", unreadable)
     assert cli.main(["wait", "api", "--repo", str(rig.repo)]) == EXIT_UNAVAILABLE
     assert "claude agents" in capsys.readouterr().err
 
@@ -468,14 +464,13 @@ def test_the_command_line(
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("CODEX_HOME", str(rig.codex_home))
-    monkeypatch.setattr(lifecycle, "find_codex", lambda: rig.codex)
+    monkeypatch.setattr(commands, "find_codex", lambda: rig.codex)
     monkeypatch.setattr(lifecycle, "ClaudeClient", lambda executable: rig.claude)
     monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(lifecycle, "runs_directory", lambda: rig.runs)
+    monkeypatch.setattr(close, "runs_directory", lambda: rig.runs)
     monkeypatch.setattr(followup, "WAIT_POLL", 0.05)
-    for module in (lifecycle, followup):
-        monkeypatch.setattr(module, "managed_directory", lambda home: rig.store.directory)
-        monkeypatch.setattr(module, "claude_home", lambda: rig.home)
+    monkeypatch.setattr(commands, "managed_directory", lambda home: rig.store.directory)
+    monkeypatch.setattr(commands, "claude_home", lambda: rig.home)
     monkeypatch.setattr(
         followup.send, "__kwdefaults__", {"codex": lambda: rig.codex, "sessions": rig.sessions}
     )

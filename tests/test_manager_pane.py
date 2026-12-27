@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import io
-
 import pytest
-from rich.console import Console
 
 from agentview import cli
 from agentview.demo import DemoWorld
@@ -18,6 +15,7 @@ from agentview.demo.manager_pane import (
     render_with_manager,
     status_line,
 )
+from conftest import plain
 
 
 @pytest.fixture(scope="module")
@@ -42,9 +40,7 @@ def frames():
 
 
 def text(renderable, width: int = 156) -> str:
-    console = Console(width=width, file=io.StringIO(), record=True, color_system=None)
-    console.print(renderable)
-    return console.export_text()
+    return plain(renderable, width)
 
 
 def test_conversation_follows_the_story(frames) -> None:
@@ -232,3 +228,21 @@ def test_the_spinner_looks_like_claude_codes() -> None:
     assert [str(s.style) for s in line.spans] == [ACCENT, GREY, THINKING, GREY]
     early = _spinner(Conversation((), True, session="docs", elapsed=3), 77).plain
     assert early == "✽ Working… (3s · ↓ 135 tokens · thinking with xhigh effort)"
+
+
+def test_the_manager_pane_strips_escapes_everywhere() -> None:
+    from agentview.demo.manager_pane import Conversation, Entry, pane_lines
+
+    evil = "x\x1b[31my\x07"
+    question = Entry("tool", evil, tool="AskUserQuestion", header=evil, options=((evil, evil),))
+    entries = (
+        Entry("prompt", evil),
+        Entry("reply", evil),
+        Entry("tool", evil, tool="Bash"),
+        question,
+    )
+    pane = pane_lines(
+        Conversation(entries, True, evil, session=evil, cwd=evil, repo=evil, branch=evil), 77, 80
+    )
+    text = "\n".join(line.plain for line in pane)
+    assert "\x1b" not in text and "\x07" not in text and "xy" in text

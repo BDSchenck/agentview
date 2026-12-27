@@ -28,23 +28,25 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from agentview.model import JobState, Liveness, SessionRecord, Subagent, ToolCall, TranscriptSummary
-from agentview.paths import sanitize_display
+from agentview.model import JobState, Liveness, SessionRecord, Subagent, TranscriptSummary
+from agentview.paths import absolute_path, sanitize_display
 from agentview.sources.git import in_linked_worktree
+from agentview.sources.sessions import UUID
 from agentview.sources.transcripts import (
     MAX_LINE_BYTES,
     MAX_PROMPT_CHARS,
     MAX_SUBAGENT_FILES,
     MAX_TOOL_NAME_CHARS,
-    MAX_TOOLS,
     SUBAGENT_ACTIVITY_WINDOW,
     SUBAGENT_RECENT,
     TAIL_WINDOWS,
-    activity_target,
+    Fold,
     closing_line,
+    complete_lines,
     doing_phrase,
     iter_tail_records,
     open_regular,
+    parse_record,
     parse_timestamp,
 )
 
@@ -63,11 +65,8 @@ DIED = "its process ended in the middle of a turn"
 NOT_SIGNED_IN = "not signed in to Codex"
 USAGE_LIMIT = "Codex usage limit reached"
 
-THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 # A reverted session's file has a second id after its own.
-_ROLLOUT = re.compile(
-    rf"rollout-[0-9T-]{{19}}-({THREAD_ID.pattern})(?:_{THREAD_ID.pattern})?\.jsonl"
-)
+_ROLLOUT = re.compile(rf"rollout-[0-9T-]{{19}}-({UUID.pattern})(?:_{UUID.pattern})?\.jsonl")
 _PATCHED = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", re.MULTILINE)
 _SHELL_CALLS = {"exec_command", "shell", "shell_command", "local_shell", "container.exec"}
 _WAIT_CALLS = {"wait", "wait_agent"}
@@ -138,7 +137,7 @@ class WriterLocks:
         except OSError:
             return set()
         ids = {n[: -len(".lock")] for n in names if n.endswith(".lock")}
-        return {i for i in ids if THREAD_ID.fullmatch(i)}
+        return {i for i in ids if UUID.fullmatch(i)}
 
     def held(self) -> set[str]:
         return {i for i in self.seen() if self.state(i)[0] == "alive"}
@@ -159,7 +158,6 @@ class CodexMeta:
     role: str | None
     depth: int
     cwd: Path
-    version: str | None
     started_at: datetime | None
     own_from: int  # earlier ordinals are history inherited from the parent
 
@@ -212,7 +210,6 @@ class CodexSession:
             started_at=self.meta.started_at,
             updated_at=self.updated_at,
             status_updated_at=self.state_since,
-            version=self.meta.version,
             # An ended process whose outcome cannot be read is "unknown", not merely ended.
             liveness="unknown" if self.state == "unknown" else self.liveness,
             provider="codex",
@@ -259,10 +256,8 @@ def parse_meta(record: Any, thread_id: str) -> CodexMeta | None:
     payload = record.get("payload") if isinstance(record, dict) else None
     if not isinstance(payload, dict) or record.get("type") != "session_meta":
         return None
-    cwd = payload.get("cwd")
-    if payload.get("id") != thread_id or not isinstance(cwd, str) or "\0" in cwd:
-        return None
-    if not Path(cwd).is_absolute():
+    cwd = absolute_path(payload.get("cwd"))
+    if payload.get("id") != thread_id or cwd is None:
         return None
     source = payload.get("source")
     spawn: dict[str, Any] = {}
@@ -282,7 +277,6 @@ def parse_meta(record: Any, thread_id: str) -> CodexMeta | None:
     if parent is not None:
         kind = "subagent"
     depth, own_from = spawn.get("depth"), payload.get("subagent_history_start_ordinal")
-    version = payload.get("cli_version")
     return CodexMeta(
         thread_id=thread_id,
         parent_id=parent,
@@ -291,15 +285,14 @@ def parse_meta(record: Any, thread_id: str) -> CodexMeta | None:
         nickname=_label(payload.get("agent_nickname") or spawn.get("agent_nickname")),
         role=_label(payload.get("agent_role") or spawn.get("agent_role")),
         depth=depth if type(depth) is int and depth >= 0 else 1,
-        cwd=Path(cwd),
-        version=version if isinstance(version, str) else None,
+        cwd=cwd,
         started_at=parse_timestamp(payload.get("timestamp")),
         own_from=own_from if type(own_from) is int else 0,
     )
 
 
 def _thread_id(value: Any) -> str | None:
-    return value if isinstance(value, str) and THREAD_ID.fullmatch(value) else None
+    return value if isinstance(value, str) and UUID.fullmatch(value) else None
 
 
 def _label(value: Any) -> str | None:
@@ -362,33 +355,21 @@ def _named_as_claude(name: str, arguments: Mapping[str, Any]) -> tuple[str, dict
 
 
 @dataclass
-class _Fold:
-    """What a rollout's records add up to. Records are added in file order, as they arrive."""
-
+class _CodexFold(Fold):
     own_from: int = 0
     turn: _Turn | None = None
     turn_id: str | None = None
     since: datetime | None = None
     error: str | None = None
     model: str | None = None
-    cwd: Path | None = None
-    prompt: str | None = None
-    prompt_at: datetime | None = None
-    latest_at: datetime | None = None
-    context: int | None = None
-    closing: str | None = None
-    phrase: str | None = None
     worked: bool = False  # a turn's own records were seen
     pending: dict[str, str] = field(default_factory=dict)  # call without a result -> phrase
-    tools: dict[str, ToolCall] = field(default_factory=dict)
 
     def add(self, offset: int, record: Mapping[str, Any]) -> None:
         payload, ordinal = record.get("payload"), record.get("ordinal")
         if not isinstance(payload, dict) or (type(ordinal) is int and ordinal < self.own_from):
             return
-        at = parse_timestamp(record.get("timestamp"))
-        if at is not None and (self.latest_at is None or at > self.latest_at):
-            self.latest_at = at
+        at = self.dated(record)
         kind = record.get("type")
         if kind == "event_msg":
             self._event(payload, at)
@@ -397,9 +378,7 @@ class _Fold:
         elif kind == "turn_context":
             if isinstance(payload.get("model"), str):
                 self.model = sanitize_display(payload["model"], limit=80) or self.model
-            cwd = payload.get("cwd")
-            if isinstance(cwd, str) and "\0" not in cwd and Path(cwd).is_absolute():
-                self.cwd = Path(cwd)
+            self.cwd = absolute_path(payload.get("cwd")) or self.cwd
 
     def _event(self, payload: Mapping[str, Any], at: datetime | None) -> None:
         kind, turn_id = payload.get("type"), payload.get("turn_id")
@@ -445,10 +424,10 @@ class _Fold:
         if not isinstance(call_id, str) or call_id in self.tools:
             return
         if kind == "CommandExecution":
-            self._call(call_id, "shell", {"command": item.get("command")}, at)
+            self._codex_call(call_id, "shell", {"command": item.get("command")}, at)
         elif kind == "FileChange" and isinstance(item.get("changes"), dict):
             for path in list(item["changes"])[:1]:
-                self._tool(call_id, "Edit", {"file_path": path}, at, self.cwd)
+                self.call(call_id, "Edit", {"file_path": path}, at, self.cwd)
 
     def _item(self, payload: Mapping[str, Any], at: datetime | None, offset: int) -> None:
         kind = payload.get("type")
@@ -472,11 +451,11 @@ class _Fold:
             self.worked = True
             self.closing = None
             name, arguments = _call_of(kind, payload)
-            self._call(call_id, name, arguments, at)
+            self._codex_call(call_id, name, arguments, at)
             if kind == "web_search_call":  # it has no output record
                 self.pending.pop(call_id, None)
 
-    def _call(
+    def _codex_call(
         self, call_id: str, name: str, arguments: Mapping[str, Any], at: datetime | None
     ) -> None:
         if name in _WAIT_CALLS:
@@ -490,22 +469,8 @@ class _Fold:
         if isinstance(workdir, str) and workdir and "\0" not in workdir:
             cwd = cwd / workdir if cwd else Path(workdir) if Path(workdir).is_absolute() else None
         tool, tool_input = _named_as_claude(name, arguments)
-        self._tool(call_id, tool, tool_input, at, cwd)
+        self.call(call_id, tool, tool_input, at, cwd)
         self.phrase = self.pending[call_id] = doing_phrase(tool, tool_input)
-
-    def _tool(
-        self,
-        call_id: str,
-        tool: str,
-        tool_input: Mapping[str, Any],
-        at: datetime | None,
-        cwd: Path | None,
-    ) -> None:
-        target, target_kind = activity_target(tool, tool_input)
-        self.tools.pop(call_id, None)
-        self.tools[call_id] = ToolCall(call_id, at, tool, target, target_kind, cwd)
-        while len(self.tools) > MAX_TOOLS:
-            del self.tools[next(iter(self.tools))]
 
     @property
     def doing(self) -> str | None:
@@ -543,7 +508,7 @@ class _Rollout:
     odd: bool = False  # its first line is complete, and not understood
     seen: tuple[int, int] | None = None  # size and mtime at the last read
     end: int = 0  # everything before this offset is in ``fold``
-    fold: _Fold = field(default_factory=_Fold)
+    fold: _CodexFold = field(default_factory=_CodexFold)
     whole: bool = True  # whether reading began at the start of the file
     updated_at: datetime | None = None
 
@@ -595,6 +560,13 @@ class CodexReader:
                 continue
             if wanted or include_all or self._worth_listing(rollout, meta, now):
                 listed.append(self._session(rollout, meta))
+        notice = f"skipped {odd} Codex session(s) in a format agentview does not understand"
+        return listed + self._recent_children(rollouts, listed, now), (notice,) if odd else ()
+
+    def _recent_children(
+        self, rollouts: list[_Rollout], listed: list[CodexSession], now: datetime
+    ) -> list[CodexSession]:
+        """The subagents of listed sessions that run or were written to lately, newest first."""
         shown = {s.meta.thread_id for s in listed}
         parents = {r.meta.thread_id: r.meta.parent_id for r in rollouts if r.meta}
         children: list[CodexSession] = []
@@ -609,8 +581,7 @@ class CodexReader:
                 now - _modified(rollout) <= SUBAGENT_ACTIVITY_WINDOW
             ):
                 children.append(self._session(rollout, replace(meta, root_id=root)))
-        notice = f"skipped {odd} Codex session(s) in a format agentview does not understand"
-        return listed + children, (notice,) if odd else ()
+        return children
 
     def occupants(self, now: datetime) -> list[Occupant]:
         """Every session of any kind that is, or may be, running, and where it works. For close,
@@ -651,7 +622,7 @@ class CodexReader:
         if self._recent is None or clock - self._recent[0] >= SCAN_TTL:
             self._recent = (clock, self._scan(now))
         found = self._recent[1]
-        named = {i for i in requested if THREAD_ID.fullmatch(i)} | self.locks.held()
+        named = {i for i in requested if UUID.fullmatch(i)} | self.locks.held()
         missing = named - set(found)
         if any(i not in self._located for i in missing):  # probably just started
             found = self._scan(now)
@@ -740,23 +711,22 @@ class CodexReader:
         except (OSError, OverflowError, ValueError):
             return
         rollout.head_size = len(data)
-        lines = data.split(b"\n")[:-1]  # the last piece is still being written
+        lines = complete_lines(data)
         if not lines:
             rollout.odd = len(data) >= MAX_LINE_BYTES
             return
         if rollout.meta is None:
             match = _ROLLOUT.fullmatch(rollout.path.name)
-            rollout.meta = parse_meta(_loads(lines[0]), match[1]) if match else None
+            rollout.meta = parse_meta(parse_record(lines[0]), match[1]) if match else None
             if rollout.meta is None:
                 rollout.odd = True
                 return
-            rollout.fold = _Fold(own_from=rollout.meta.own_from)
+            rollout.fold = _CodexFold(own_from=rollout.meta.own_from)
         for line in lines[1:]:
             if b'"UserMessage"' not in line and b'"user_message"' not in line:
                 continue
-            record = _loads(line)
-            payload = record.get("payload")
-            ordinal = record.get("ordinal")
+            record = parse_record(line) or {}
+            payload, ordinal = record.get("payload"), record.get("ordinal")
             if type(ordinal) is int and ordinal < rollout.meta.own_from:
                 continue
             if record.get("type") == "event_msg" and isinstance(payload, dict):
@@ -764,7 +734,7 @@ class CodexReader:
                 if rollout.task is not None:
                     return
 
-    def _read_tail(self, rollout: _Rollout, own_from: int) -> None:
+    def _read_tail(self, rollout: _Rollout) -> None:
         try:
             info = rollout.path.stat()
             seen = (info.st_size, info.st_mtime_ns)
@@ -780,21 +750,22 @@ class CodexReader:
                     fh.seek(rollout.end)
                     data = fh.read(TAIL_WINDOWS[-1])
                 position = rollout.end
-                for line in data.split(b"\n")[:-1]:
-                    if len(line) <= MAX_LINE_BYTES:
-                        rollout.fold.add(position, _loads(line))
+                for line in complete_lines(data):
+                    record = parse_record(line) if len(line) <= MAX_LINE_BYTES else None
+                    if record is not None:
+                        rollout.fold.add(position, record)
                     position += len(line) + 1
                 rollout.end = position
             else:
-                self._read_afresh(rollout, own_from)
+                self._read_afresh(rollout)
             rollout.seen = seen
         except OSError:
             return
 
-    def _read_afresh(self, rollout: _Rollout, own_from: int) -> None:
+    def _read_afresh(self, rollout: _Rollout) -> None:
         for window in TAIL_WINDOWS:
             records, whole = iter_tail_records(rollout.path, window)
-            fold = _Fold(own_from=own_from)
+            fold = _CodexFold(own_from=rollout.fold.own_from)
             for offset, record in records:
                 fold.add(offset, record)
             if whole or (fold.turn and fold.prompt):
@@ -818,7 +789,7 @@ class CodexReader:
 
     def _judge(self, rollout: _Rollout, meta: CodexMeta) -> CodexSession:
         liveness, pid = self.locks.state(meta.thread_id)
-        self._read_tail(rollout, meta.own_from)
+        self._read_tail(rollout)
         fold = rollout.fold
         turn = fold.turn
         if turn is None and fold.worked and not rollout.whole:
@@ -895,14 +866,6 @@ def _root(meta: CodexMeta, parents: Mapping[str, str | None], shown: set[str]) -
 
 def _modified(rollout: _Rollout) -> datetime:
     return rollout.updated_at or datetime.min.replace(tzinfo=timezone.utc)
-
-
-def _loads(line: bytes) -> dict[str, Any]:
-    try:
-        record = json.loads(line)
-    except (ValueError, RecursionError):
-        return {}
-    return record if isinstance(record, dict) else {}
 
 
 def _numbered(folder: Path, digits: int) -> list[str]:

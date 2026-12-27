@@ -16,16 +16,25 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from rich.console import Console, RenderableType
 from rich.live import Live
 from rich.text import Text
 
 from agentview import __version__
+from agentview.codex import open_command
+from agentview.errors import EXIT_INVALID, EXIT_OK
 from agentview.managed import ManagedStore, codex_names, managed_directory
-from agentview.model import Agent, Snapshot, snapshot_to_dict
-from agentview.paths import claude_home, codex_home, configured_roots, is_dir, sanitize_display
+from agentview.model import MANAGER_NAME, Agent, Snapshot, snapshot_to_dict
+from agentview.paths import (
+    batch_file_unsafe,
+    claude_home,
+    codex_home,
+    configured_roots,
+    is_dir,
+    sanitize_display,
+)
 from agentview.render import render_layout, render_snapshot
 from agentview.snapshot import SnapshotBuilder
 from agentview.sources.codex import CodexReader
@@ -34,9 +43,8 @@ from agentview.sources.jobs import JobReader
 if TYPE_CHECKING:
     from agentview.demo import DemoWorld
     from agentview.demo.manager_pane import Conversation
-
-EXIT_OK = 0
-EXIT_USAGE = 2
+    from agentview.keys import Event, KeyReader
+    from agentview.lifecycle import Command
 
 
 def parse_interval(value: str) -> float:
@@ -148,9 +156,7 @@ class View:
 
     selected: str | None = None  # an agent id
     hint: str | None = None
-    top: str | None = (
-        None  # the first agent on screen while one is highlighted: the scroll position
-    )
+    top: str | None = None  # the first agent on screen: the scroll position
     keys: bool = True  # whether keys can be read at all (not when stdin is redirected)
 
 
@@ -167,6 +173,7 @@ Frame = Callable[[Snapshot, int, int, View], Screen]
 # How to open an agent's session: the command to run in this terminal, or why it can't be.
 Opener = Callable[[Agent], "list[str] | str"]
 HINT_SECONDS = 3.0
+WATCH_PAUSE = 0.05  # between two looks at the keyboard
 
 
 def _readout(snapshot: Snapshot, width: int, height: int, view: View) -> Screen:
@@ -186,9 +193,6 @@ def _readout(snapshot: Snapshot, width: int, height: int, view: View) -> Screen:
 def attach_command(agent: Agent, claude: str | None = None) -> list[str] | str:
     """``claude attach <job id>`` for a background agent, or ``codex resume <id>`` for a Codex one
     that has finished; or why its session can't be opened."""
-    from agentview.manager import batch_file_unsafe
-    from agentview.snapshot import MANAGER_NAME
-
     if agent.kind != "bg":
         if agent.name == MANAGER_NAME:
             return "agentmanager is already open in its own pane"
@@ -215,9 +219,6 @@ def attach_command(agent: Agent, claude: str | None = None) -> list[str] | str:
 
 def _resume_command(agent: Agent) -> list[str] | str:
     """Codex can open a session only once no process is writing it."""
-    from agentview.codex import open_command
-    from agentview.manager import batch_file_unsafe
-
     if agent.status == "busy":
         return f"{agent.name} is still running: a running codex exec cannot be opened"
     if agent.liveness == "alive":
@@ -228,10 +229,7 @@ def _resume_command(agent: Agent) -> list[str] | str:
     if found is None:
         return "codex is not on PATH"
     folder = agent.cwd if is_dir(agent.cwd) else None
-    command = open_command(agent.id, executable=found, folder=folder)
-    if batch_file_unsafe(command):
-        return "codex resolves to a batch file; run codex resume yourself"
-    return command
+    return open_command(agent.id, executable=found, folder=folder)
 
 
 def _move(order: list[str], selected: str | None, step: int) -> str | None:
@@ -276,100 +274,134 @@ def run_watch(
 
     if not console.is_terminal:
         console.print("--watch needs an interactive terminal", style="red")
-        return EXIT_USAGE
-    snapshot: Snapshot | None = None
-    pending: _Collection | None = _Collection(collect)
-    started = time.monotonic()
-    size = (0, 0)
-    view = View()
-    hint_until = 0.0
-    screen = Screen(Text(""))
+        return EXIT_INVALID
+    watch = _Watch(console, collect, interval, frame, opener)
     try:
         with (
             Live(console=console, screen=True, auto_refresh=False, transient=True) as live,
             KeyReader(console.file) as keys,
         ):
-            view.keys = keys.active
+            watch.view.keys = keys.active
             live.update(Text("agentview  ·  collecting…", style="dim"), refresh=True)
-            while True:
-                now = time.monotonic()
-                if pending is None and now - started >= interval:
-                    pending = _Collection(collect)
-                    started = now
-                changed = False
-                if pending is not None and pending.done.is_set():
-                    if pending.error is not None:  # keep showing the last good frame
-                        console.log(
-                            Text(f"collection failed: {sanitize_display(str(pending.error))}")
-                        )
-                    else:
-                        snapshot = pending.snapshot
-                    pending = None
-                    changed = True
-                if view.hint is not None and now >= hint_until:
-                    view.hint = None
-                    changed = True
-                open_now: str | None = None
-                events = keys.poll()
-                if view.keys != keys.active:
-                    view.keys = keys.active
-                    changed = True
-                # After a resize the row map belongs to a screen that is gone: whatever was
-                # pressed or clicked on it is dropped, and the next frame maps the new one.
-                resized = (console.width, console.height) != size
-                for event in events:
-                    changed = True
-                    if event.name == "quit":
-                        return EXIT_OK
-                    if resized:
-                        continue
-                    if event.name in ("up", "down"):
-                        step = -1 if event.name == "up" else 1
-                        # Nothing to move through while the readout itself is not shown.
-                        listed = snapshot.agents if snapshot is not None and screen.rows else ()
-                        view.selected = _move([a.id for a in listed], view.selected, step)
-                    elif event.name == "escape":
-                        view.selected = None
-                    elif event.name == "enter" and view.selected in screen.rows.values():
-                        open_now = view.selected  # only an agent the user can see
-                    elif event.name == "click" and event.column >= screen.left:
-                        clicked = screen.rows.get(event.row)
-                        if clicked is not None:
-                            view.selected = open_now = clicked
-                if open_now is not None and snapshot is not None:
-                    agent = next((a for a in snapshot.agents if a.id == open_now), None)
-                    command = opener(agent) if agent is not None else "that agent has gone"
-                    if isinstance(command, str):
-                        view.hint, hint_until = command, now + HINT_SECONDS
-                    else:
-                        live.stop()
-                        try:
-                            with keys.suspend():
-                                problem = _run_attached(command)
-                        except OSError:
-                            problem = "could not hand the terminal over"
-                        live.start()
-                        view.keys = keys.active
-                        if problem:
-                            view.hint, hint_until = problem, time.monotonic() + HINT_SECONDS
-                        if pending is None:  # refresh now; never two collectors at once
-                            pending, started = _Collection(collect), time.monotonic()
-                        else:
-                            started = time.monotonic() - interval  # right after this one
-                current = (console.width, console.height)
-                # A background job must not draw over the shell; it catches up in front.
-                if keys.foreground and snapshot is not None and (changed or current != size):
-                    size = current
-                    screen = frame(snapshot, current[0], current[1], view)
-                    if view.selected is not None and view.selected not in screen.rows.values():
-                        view.selected = None  # it left, or no longer fits: nothing is highlighted
-                        screen = frame(snapshot, current[0], current[1], view)
-                    view.top = screen.rows[min(screen.rows)] if screen.rows else None
-                    live.update(screen.renderable, refresh=True)
-                time.sleep(0.05)
+            while watch.turn(live, keys):
+                time.sleep(WATCH_PAUSE)
     except KeyboardInterrupt:
         pass
     return EXIT_OK
+
+
+class _Watch:
+    """The watch screen between two turns of its loop."""
+
+    def __init__(
+        self,
+        console: Console,
+        collect: Callable[[], Snapshot],
+        interval: float,
+        frame: Frame,
+        opener: Opener,
+    ) -> None:
+        self.console, self.collect, self.interval = console, collect, interval
+        self.frame, self.opener = frame, opener
+        self.view = View()
+        self.hint_until = 0.0
+        self.snapshot: Snapshot | None = None
+        self.screen = Screen(Text(""))
+        self.size = (0, 0)  # of the terminal, when ``screen`` was drawn
+        self.pending: _Collection | None = _Collection(collect)
+        self.started = time.monotonic()  # when the last collection was
+
+    def turn(self, live: Live, keys: KeyReader) -> bool:
+        """Take in whatever happened, and draw it. False once the user quits."""
+        now, view = time.monotonic(), self.view
+        changed = self._collected(now)
+        if view.hint is not None and now >= self.hint_until:
+            view.hint = None
+            changed = True
+        events = keys.poll()
+        if view.keys != keys.active:
+            view.keys = keys.active
+            changed = True
+        # After a resize the row map belongs to a screen that is gone: whatever was pressed or
+        # clicked on it is dropped, and the next frame maps the new one.
+        resized = (self.console.width, self.console.height) != self.size
+        to_open: str | None = None
+        for event in events:
+            if event.name == "quit":
+                return False
+            if not resized:
+                to_open = self._pressed(event) or to_open
+        if to_open is not None and self.snapshot is not None:
+            self._open(to_open, self.snapshot, live, keys)
+        size = (self.console.width, self.console.height)
+        # A background job must not draw over the shell; it catches up in front.
+        if keys.foreground and self.snapshot is not None:
+            if changed or events or size != self.size:
+                self.size = size
+                self._draw(self.snapshot, live)
+        return True
+
+    def _collected(self, now: float) -> bool:
+        """Whether a collection has ended, after starting one if it is time."""
+        if self.pending is None and now - self.started >= self.interval:
+            self.pending, self.started = _Collection(self.collect), now
+        if self.pending is None or not self.pending.done.is_set():
+            return False
+        if self.pending.error is not None:  # keep showing the last good frame
+            error = sanitize_display(str(self.pending.error))
+            self.console.log(Text(f"collection failed: {error}"))
+        else:
+            self.snapshot = self.pending.snapshot
+        self.pending = None
+        return True
+
+    def _pressed(self, event: Event) -> str | None:
+        """Move the highlight. Returns the agent to open, which is always one the user can see."""
+        view, rows = self.view, self.screen.rows
+        if event.name in ("up", "down"):
+            # Nothing to move through while the readout itself is not shown.
+            listed = self.snapshot.agents if self.snapshot is not None and rows else ()
+            step = -1 if event.name == "up" else 1
+            view.selected = _move([a.id for a in listed], view.selected, step)
+        elif event.name == "escape":
+            view.selected = None
+        elif event.name == "enter" and view.selected in rows.values():
+            return view.selected
+        elif event.name == "click" and event.column >= self.screen.left and event.row in rows:
+            view.selected = rows[event.row]
+            return view.selected
+        return None
+
+    def _open(self, agent_id: str, snapshot: Snapshot, live: Live, keys: KeyReader) -> None:
+        agent = next((a for a in snapshot.agents if a.id == agent_id), None)
+        command = self.opener(agent) if agent is not None else "that agent has gone"
+        if isinstance(command, str):
+            problem: str | None = command
+        else:
+            live.stop()
+            try:
+                with keys.suspend():
+                    problem = _run_attached(command)
+            except OSError:
+                problem = "could not hand the terminal over"
+            live.start()
+            self.view.keys = keys.active
+            if self.pending is None:  # refresh now; never two collectors at once
+                self.pending, self.started = _Collection(self.collect), time.monotonic()
+            else:
+                self.started = time.monotonic() - self.interval  # right after this one
+        if problem:
+            self.view.hint, self.hint_until = problem, time.monotonic() + HINT_SECONDS
+
+    def _draw(self, snapshot: Snapshot, live: Live) -> None:
+        view = self.view
+        self.screen = self.frame(snapshot, *self.size, view)
+        if view.selected is not None and view.selected not in self.screen.rows.values():
+            view.selected = None  # it left, or no longer fits: nothing is highlighted
+            self.screen = self.frame(snapshot, *self.size, view)
+        rows = self.screen.rows
+        view.top = rows[min(rows)] if rows else None
+        live.update(self.screen.renderable, refresh=True)
 
 
 class _LiveDemo:
@@ -498,16 +530,12 @@ def main(argv: list[str] | None = None) -> int:
         from agentview.manager import main as manager_main
 
         return manager_main(argv[1:])
-    if argv and argv[0] in ("spawn", "close"):
-        from agentview.lifecycle import main as lifecycle_main
+    if argv and argv[0] in ("spawn", "send", "close"):
+        from agentview.commands import main as command_main
 
-        return lifecycle_main("spawn" if argv[0] == "spawn" else "close", argv[1:])
-    if argv and argv[0] == "send":
-        from agentview.followup import send_main
-
-        return send_main(argv[1:])
+        return command_main(cast("Command", argv[0]), argv[1:])
     if argv and argv[0] == "wait":
-        from agentview.followup import wait_main
+        from agentview.commands import wait_main
 
         return wait_main(argv[1:])
     if argv and argv[0] == "log":

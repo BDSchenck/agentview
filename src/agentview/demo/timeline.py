@@ -21,13 +21,17 @@ import json
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from agentview.lifecycle import Outcome
+from agentview.managed import ManagedAgent
+from agentview.model import MANAGER_NAME
+
 if TYPE_CHECKING:
     from agentview.demo.world import DemoWorld
 
 Action = Callable[["DemoWorld"], None]
 Event = tuple[float, Action]
 
-M = "agentmanager"
+M = MANAGER_NAME
 PROMPT_1 = (
     "Spin up four agents: harbor gets a health endpoint, a dashboard empty state and CLI smoke "
     "tests; orbit gets a quick start. Each tests and commits its work."
@@ -168,8 +172,6 @@ def _finish(key: str, text: str) -> Action:
 def _lifecycle_result(w: DemoWorld, key: str, command: str) -> str:
     """The JSON a real spawn or close would print, built with the real result type."""
     from agentview.demo.world import _BY_KEY
-    from agentview.lifecycle import Outcome
-    from agentview.managed import ManagedAgent
 
     agent = _BY_KEY[key]
     main = w.worktree_paths[agent.repo]
@@ -247,19 +249,6 @@ def _tests_ran(count: int) -> str:
     ]
     shown = names if count == 6 else [n for n in names if "test_cli" not in n]
     return "\n".join([*shown, "", "-" * 70, f"Ran {count} tests in 0.041s", "", "OK"])
-
-
-def _diff(key: str) -> str:
-    """The start of the diff agentmanager reviews before merging."""
-    changes = {
-        "api": ("src/api.py", API),
-        "ui": ("src/dashboard.py", DASHBOARD),
-        "tests": ("tests/test_cli.py", CLI_TESTS),
-        "docs": ("docs/quickstart.md", QUICKSTART),
-    }
-    path, contents = changes[key]
-    added = "\n".join(f"+{line}" for line in contents.splitlines())
-    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{added}"
 
 
 def _merged(key: str) -> str:
@@ -405,7 +394,7 @@ def timeline() -> list[Event]:
         (6.5, lambda w: w.sub_tool("api", "audit", "Read", {"file_path": "tests/test_api.py"})),
         # The user selects docs in the readout and presses Enter: its session takes the readout's
         # pane (claude attach). They pick an answer in its question popup and leave again.
-        (7.5, lambda w: w.select("agentmanager")),
+        (7.5, lambda w: w.select(M)),
         (8, lambda w: w.select("docs")),  # down one row
         (8.75, lambda w: w.attach("docs")),
         (10.25, lambda w: w.highlight(1)),

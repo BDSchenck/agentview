@@ -20,11 +20,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from rich.console import Console, Group, RenderableType
+from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
-from agentview.model import Snapshot
+from agentview.colors import AGENT_STYLES
+from agentview.model import MANAGER_NAME, Snapshot
 from agentview.paths import sanitize_display
+from agentview.render import render_layout
 
 MIN_PANE = 40
 CWD = "~/code/harbor"
@@ -61,7 +64,7 @@ class Conversation:
     context_tokens: int | None = None  # for the status line, from the readout's snapshot
     worktrees: int = 0  # linked worktrees of the session's repository, for the status line
     color: str = "#22d3ee"  # the session's agent colour in the readout
-    session: str = "agentmanager"  # whose session the pane shows (another one when attached)
+    session: str = MANAGER_NAME  # whose session the pane shows (another one when attached)
     cwd: str = CWD
     repo: str = "harbor"
     repo_color: str = "#60a5fa"  # the repository's colour in the readout
@@ -77,7 +80,7 @@ def read_conversation(
     working: bool,
     draft: str = "",
     pending: str | None = None,
-    session: str = "agentmanager",
+    session: str = MANAGER_NAME,
     cwd: str = CWD,
     choice: int = 0,
 ) -> Conversation:
@@ -354,7 +357,7 @@ def _popup(entry: Entry, choice: int, width: int) -> list[Text]:
 def _spinner(conversation: Conversation, width: int) -> Text:
     """``✢ Coordinating… (22s · ↓ 1.0k tokens · still thinking with xhigh effort)``, loosely as
     Claude Code draws it: the token count is only a plausible one for the time."""
-    verb = "Coordinating" if conversation.session == "agentmanager" else "Working"
+    verb = "Coordinating" if conversation.session == MANAGER_NAME else "Working"
     seconds = int(max(conversation.elapsed, 0.0))
     count = seconds * 45
     tokens = str(count) if count < 1000 else f"{count / 1000:.1f}k"
@@ -454,8 +457,6 @@ def layout_with_manager(
     name) or ``selected_id`` highlighted, or, while the user has opened an agent from it,
     that agent's session (``attached``), as ``claude attach`` shows it in the same pane.
     """
-    from agentview.render import render_layout
-
     pane = (width - 1) // 2
     readout_width = width - pane - 1
     if selected is not None:
@@ -503,8 +504,6 @@ def layout_with_manager(
 
 def _with_snapshot(conversation: Conversation, snapshot: Snapshot) -> Conversation:
     """Fill the status line's live facts from the same snapshot the readout shows."""
-    from agentview.colors import AGENT_STYLES
-
     agent = next((a for a in snapshot.agents if a.name == conversation.session), None)
     if agent is None:
         return conversation
@@ -537,6 +536,4 @@ def _padded(line: Text, width: int) -> Text:
 
 
 def _indent(renderable: RenderableType) -> RenderableType:
-    from rich.padding import Padding
-
     return Padding(renderable, (0, 0, 0, 1))

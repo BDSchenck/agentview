@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import io
 from datetime import timezone
 from pathlib import Path
 
 import pytest
-from rich.console import Console
 
 from agentview.model import snapshot_to_dict
 from agentview.render import format_context, render_snapshot
 from agentview.snapshot import SnapshotBuilder
 from agentview.sources.transcripts import context_tokens
-from conftest import NOW, tool_use, transcript_path, write_jsonl, write_session
+from conftest import NOW, plain, tool_use, transcript_path, write_jsonl, write_session
 
 SID = "00000000-0000-4000-8000-000000000001"
 
@@ -59,9 +57,7 @@ def test_latest_call_wins_and_shows_in_wide_layouts(claude_home: Path) -> None:
     assert snapshot_to_dict(snap)["agents"][0]["context_tokens"] == 41_501
 
     def text(width: int) -> str:
-        console = Console(width=width, file=io.StringIO(), record=True, color_system=None)
-        console.print(render_snapshot(snap, width=width))
-        return console.export_text()
+        return plain(render_snapshot(snap, width=width), width)
 
     assert "40k ctx" in text(110)
     assert "ctx" not in text(70)  # no room to label it, so it is left out

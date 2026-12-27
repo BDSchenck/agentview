@@ -163,33 +163,10 @@ class _Exits:
         raise AssertionError("Ctrl+C must never kill Claude Code")
 
 
-def test_ask_permissions_reaches_the_workers_agentmanager_spawns(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """agentview manager --ask-permissions marks agentmanager's environment; every
-    `agentview spawn` run from that session inherits it and keeps the prompts too."""
-    from agentview import lifecycle
-
+def test_ask_permissions_marks_the_environment() -> None:
     marked = manager.manager_environment({"PATH": "x"}, ask_permissions=True)
     assert marked[manager.ASK_PERMISSIONS_ENV] == "1"
     assert manager.ASK_PERMISSIONS_ENV not in manager.manager_environment(marked, False)
-
-    seen: dict[str, bool] = {}
-
-    def fake_spawn(*args, ask_permissions: bool, **kwargs):
-        seen["ask"] = ask_permissions
-        raise SystemExit(0)
-
-    monkeypatch.setattr(lifecycle, "spawn", fake_spawn)
-    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
-    argv = ["api", "--repo", ".", "--base", "main", "--task", "x"]
-    for env, expected in (({manager.ASK_PERMISSIONS_ENV: "1"}, True), ({}, False)):
-        monkeypatch.delenv(manager.ASK_PERMISSIONS_ENV, raising=False)
-        for key, value in env.items():
-            monkeypatch.setenv(key, value)
-        with pytest.raises(SystemExit):
-            lifecycle.main("spawn", argv)
-        assert seen["ask"] is expected
 
 
 def test_ctrl_c_is_left_to_claude_code() -> None:
@@ -224,6 +201,7 @@ def test_the_permission_choice_travels_from_the_manager_to_the_worker(
     """The environment manager.launch gives Claude Code decides the worker's command line."""
     from types import SimpleNamespace
 
+    from agentview import commands as command_line
     from agentview import lifecycle
 
     given: dict[str, str] = {}
@@ -254,8 +232,8 @@ def test_the_permission_choice_travels_from_the_manager_to_the_worker(
         commands.append(claude.background_command(name, task, ask_permissions=ask_permissions))
         return lifecycle.Outcome("spawn", error=lifecycle.LifecycleError(1, "x", "x"))
 
-    monkeypatch.setattr(lifecycle, "spawn", spawn)
-    lifecycle.main("spawn", ["api", "--repo", ".", "--base", "main", "--task", "x"])
+    monkeypatch.setattr(command_line, "spawn", spawn)
+    command_line.main("spawn", ["api", "--repo", ".", "--base", "main", "--task", "x"])
     assert ("--dangerously-skip-permissions" in commands[0]) is not ask
 
 
@@ -317,3 +295,52 @@ def test_continue_never_opens_a_conversation_twice(
     env = {"CLAUDE_CONFIG_DIR": str(home)}
     assert manager.launch(**args, env=env, cwd=cwd, continue_last=True) == 0
     assert ("--resume" in seen[0]) is not already_open
+
+
+def test_batch_files_never_get_interpretable_arguments() -> None:
+    brief = "--append-system-prompt-file"
+    assert manager.batch_file_unsafe(["C:/npm/claude.cmd", brief, "C:/a&b/x.md"])
+    assert manager.batch_file_unsafe(["C:/npm/CLAUDE.BAT", brief, "C:/100%/x.md"])
+    assert not manager.batch_file_unsafe(["C:/npm/claude.cmd", brief, "C:/Program Files/x.md"])
+    assert not manager.batch_file_unsafe(["C:/bin/claude.exe", brief, "C:/a&b/x.md"])
+    assert manager.batch_file_unsafe(["C:/tools/%BIN%/claude.cmd", "-n", "agentmanager"])
+
+
+def test_display_command_quotes_for_the_shell() -> None:
+    posix = manager.display_command(["agentview", "--root", "/tmp/a;b $(x)"], windows=False)
+    assert posix == "agentview --root '/tmp/a;b $(x)'"
+    windows = manager.display_command(
+        ["agentview", "--root", "C:\\it's here", "--root", "C:\\plain"], windows=True
+    )
+    assert windows == "agentview --root 'C:\\it''s here' --root C:\\plain"
+    assert (
+        manager.display_command(["C:\\a b\\x.exe", "-v"], windows=True) == "& 'C:\\a b\\x.exe' -v"
+    )
+
+
+def test_windows_terminal_escapes_the_directory_too(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(manager.shutil, "which", lambda name: f"C:/bin/{name}.exe")
+    odd = tmp_path / "work;new-tab"
+    _, commands = manager.split_commands({"WT_SESSION": "x"}, odd, ["py"])
+    directory = commands[0][commands[0].index("-d") + 1]
+    assert directory.endswith("work\\;new-tab")
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1", "0.1"])
+def test_manager_rejects_bad_intervals(value: str) -> None:
+    with pytest.raises(SystemExit):
+        manager.build_parser().parse_args(["--interval", value])
+
+
+def test_the_manager_prints_no_escapes(capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentview import manager
+
+    manager._open_view([Path("/code/\x1b[31mred")], 1.0, False, True, {}, Path("/code"))
+    monkeypatch.setattr(manager.shutil, "which", lambda name: "/x\x1b[31m&/claude.cmd")
+    manager.launch(
+        roots=(), interval=1.0, include_all=False, no_split=True, env={}, cwd=Path("/code")
+    )
+    out, err = capsys.readouterr()
+    assert "red" in out and "claude.cmd" in err and "\x1b" not in out + err

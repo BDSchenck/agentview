@@ -17,10 +17,9 @@ import pytest
 from agentview import codex
 from agentview.codex import CodexClient, CodexError, CodexRun, is_running
 from conftest import git, init_repo
+from fakecodex import SESSION, install
 
-SESSION = "01a00000-0000-7000-8000-000000000001"
-FAKE = Path(__file__).with_name("fakecodex.py")
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="the fake codex is a POSIX script")
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Codex agents are Linux-only")
 
 
 class World:
@@ -31,9 +30,7 @@ class World:
         self.home = tmp_path / "codex"
         self.runs = tmp_path / "runs"
         self.log = tmp_path / "fake.json"
-        self.fake = tmp_path / "codex-bin"
-        self.fake.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
-        self.fake.chmod(0o755)
+        self.fake = install(tmp_path / "codex-bin")
         self.started: list[CodexRun] = []
 
     def client(self, **kwargs: Any) -> CodexClient:
@@ -136,7 +133,7 @@ def test_failures_are_named(world: World, task: str, code: str, text: str) -> No
 
 def test_a_run_that_never_starts_is_ended(world: World) -> None:
     with pytest.raises(CodexError) as caught:
-        world.client(start_timeout=1.0).launch(world.worktree, "silent")
+        world.client(start_timeout=0.3).launch(world.worktree, "silent")
     assert caught.value.code == "launch_timeout"
     listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, check=True)
     assert str(world.runs) not in listed.stdout

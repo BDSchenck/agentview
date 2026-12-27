@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 SCHEMA_VERSION = 1
+MANAGER_NAME = "agentmanager"  # whose name puts it first on screen, and grants nothing
 
 AgentColor = Literal["red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan"]
 Liveness = Literal["alive", "dead", "unknown"]
@@ -61,7 +62,6 @@ class SessionRecord:
     started_at: datetime | None
     updated_at: datetime | None
     status_updated_at: datetime | None
-    version: str | None
     liveness: Liveness
     job_id: str | None = None  # Claude Code background jobs (kind "bg") carry a short job id
     provider: Provider = "claude"
@@ -84,14 +84,14 @@ class TranscriptSummary:
     """What the bounded tail of one transcript says about its session right now."""
 
     path: Path | None
-    latest_cwd: Path | None
-    latest_at: datetime | None
-    title: str | None
-    latest_prompt: str | None
-    latest_prompt_at: datetime | None
-    doing: str | None
-    tools: tuple[ToolCall, ...]
-    tail_limited: bool
+    latest_cwd: Path | None = None
+    latest_at: datetime | None = None
+    title: str | None = None
+    latest_prompt: str | None = None
+    latest_prompt_at: datetime | None = None
+    doing: str | None = None
+    tools: tuple[ToolCall, ...] = ()
+    tail_limited: bool = False  # the latest prompt or activity may lie before the part read
     context_tokens: int | None = None  # input + cache tokens of the latest API call
     closing_text: str | None = None  # first useful line of a reply nothing has followed yet
 
@@ -260,12 +260,17 @@ def attention(agent: Agent) -> Attention:
 # --------------------------------------------------------------------------- serialisation
 
 
+def utc_stamp(when: datetime) -> str:
+    """RFC 3339 in UTC, with milliseconds."""
+    utc = when.astimezone(timezone.utc)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
+
+
 def _to_json(value: Any) -> Any:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: _to_json(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, datetime):
-        utc = value.astimezone(timezone.utc)
-        return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
+        return utc_stamp(value)
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, Path):

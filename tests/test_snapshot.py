@@ -359,3 +359,13 @@ def test_quiet_since_is_the_last_sign_of_the_agent_or_its_subagents(world) -> No
     assert quiet() is None
     add_agent(home, 1, repo, **fields)  # nothing recorded: silence cannot be told
     assert quiet() is None
+
+
+def test_relative_targets_keep_unusual_names(tmp_path: Path) -> None:
+    from agentview.snapshot import _relative
+
+    base = tmp_path / "wt"
+    assert _relative(base / "..notes" / "a.md", base) == "..notes/a.md"
+    assert _relative(tmp_path / "other" / "a.md", base) is None
+    if os.name != "nt":
+        assert _relative(base / r"a\b.py", base) == r"a\b.py"  # a backslash in a name

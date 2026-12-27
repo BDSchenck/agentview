@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import io
+import json
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
-from rich.console import Console
 
-from agentview.model import Activity, Agent, Repo, Snapshot, Subagent, Today, Worktree
+from agentview.model import Activity, Agent, Repo, Snapshot, Subagent, Today
 from agentview.render import (
     branch_graph,
     format_age,
@@ -17,59 +16,21 @@ from agentview.render import (
     render_snapshot,
     shorten_home,
 )
-from conftest import NOW
-
-
-def worktree(label: str, **kw) -> Worktree:
-    fields = dict(
-        id=f"/r/{label}",
-        repo_id="/r/.git",
-        path=Path(f"/r/{label}"),
-        label=label,
-        branch=f"feat/{label}",
-        head_sha="abcdef1234567",
-        is_main=False,
-        is_bare=False,
-        is_detached=False,
-        is_prunable=False,
-        ahead=2,
-        behind=1,
-        added=8,
-        deleted=1,
-        changed=1,
-        untracked=0,
-        last_commit_at=NOW,
-        agent_ids=(),
-        shared=False,
-        stale=False,
-    )
-    fields.update(kw)
-    return Worktree(**fields)
+from conftest import ESC, NOW, make_agent, make_snapshot, make_worktree, plain
 
 
 def agent(name: str, status: str = "busy", text: str = "editing", **kw) -> Agent:
     fields = dict(
-        id=f"id-{name}",
-        pid=1,
-        name=name,
-        color="blue",
-        kind="interactive",
-        liveness="alive",
-        status=status,
-        status_text=text,
         status_since=NOW - timedelta(minutes=4),
-        waiting_for=None,
-        cwd=Path("/r/api"),
         repo_id="/r/.git",
         worktree_id="/r/api",
         latest_prompt=f"prompt for {name}",
         latest_prompt_at=NOW,
         last_activity_at=NOW,
         started_at=NOW,
-        subagents=(),
     )
-    fields.update(kw)
-    return Agent(**fields)
+    given = dict(id=f"id-{name}", name=name, status=status, status_text=text)
+    return make_agent(**{**fields, **given, **kw})
 
 
 def snapshot(agents=(), repos=None, activity=(), notices=()) -> Snapshot:
@@ -82,27 +43,24 @@ def snapshot(agents=(), repos=None, activity=(), notices=()) -> Snapshot:
                 "#60a5fa",
                 "main",
                 (
-                    worktree("harbor", is_main=True, ahead=0, behind=0, branch="main"),
-                    worktree("api", agent_ids=tuple(a.id for a in agents), shared=len(agents) > 1),
+                    make_worktree("harbor", is_main=True, ahead=0, behind=0, branch="main"),
+                    make_worktree(
+                        "api", agent_ids=tuple(a.id for a in agents), shared=len(agents) > 1
+                    ),
                 ),
             ),
         )
-    return Snapshot(
-        1,
-        NOW,
-        False,
-        tuple(agents),
-        tuple(activity),
-        tuple(repos),
-        Today(date(2026, 1, 15), len(agents), 28, 44_100, 3_200),
-        tuple(notices),
+    return make_snapshot(
+        agents,
+        activity=tuple(activity),
+        repos=tuple(repos),
+        today=Today(date(2026, 1, 15), len(agents), 28, 44_100, 3_200),
+        notices=tuple(notices),
     )
 
 
 def text_of(snap: Snapshot, width: int, height: int | None = None, watch: bool = False) -> str:
-    console = Console(width=width, record=True, file=io.StringIO(), color_system=None)
-    console.print(render_snapshot(snap, width=width, height=height, watch=watch))
-    return console.export_text()
+    return plain(render_snapshot(snap, width=width, height=height, watch=watch), width)
 
 
 def test_format_age() -> None:
@@ -119,6 +77,14 @@ def test_format_count() -> None:
     assert format_count(44_100) == "44.1k"
     assert format_count(3_000) == "3k"
     assert format_count(2_500_000) == "2.5m"
+    assert format_count(10**400).endswith("m")
+    assert [format_count(v) for v in (999, 1_000, 44_100, 999_949, 2_500_000)] == [
+        "999",
+        "1k",
+        "44.1k",
+        "999.9k",
+        "2.5m",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -318,7 +284,7 @@ def test_activity_gives_way_to_agents_when_height_is_tight() -> None:
 
 def status_cell(agents, width: int, **tree) -> str:
     """The first agent's status column."""
-    trees = (worktree("api", **tree),)
+    trees = (make_worktree("api", **tree),)
     repos = (Repo("/r/.git", Path("/r"), "harbor", "#60a5fa", "main", trees),)
     row = text_of(snapshot(agents, repos), width).splitlines()[3]
     return " ".join(row[row.index("x") + 1 : row.index("api")].split())
@@ -373,7 +339,7 @@ def test_a_stopped_or_failed_agent_says_what_it_left(tree, words, line) -> None:
             ended = [finished("x", outcome)]
             shown = status_cell(ended, width, **tree)
             assert shown.removesuffix(" 4m") == expected.replace("stopped", outcome).removesuffix(" 4m")  # fmt: skip
-            repos = (Repo("/r/.git", Path("/r"), "harbor", "#60a5fa", "main", (worktree("api", **tree),)),)  # fmt: skip
+            repos = (Repo("/r/.git", Path("/r"), "harbor", "#60a5fa", "main", (make_worktree("api", **tree),)),)  # fmt: skip
             out = text_of(snapshot(ended, repos), width)
             assert line in out if line else "left:" not in out
 
@@ -392,7 +358,7 @@ def test_a_subagents_own_name_is_shown_when_both_do_not_fit() -> None:
 
 def test_worktrees_give_way_before_agents_are_hidden() -> None:
     agents = [agent(f"w{i}") for i in range(9)]
-    trees = tuple(worktree(f"t{i}") for i in range(9))
+    trees = tuple(make_worktree(f"t{i}") for i in range(9))
     repos = (Repo("/r/.git", Path("/r"), "harbor", "#60a5fa", "main", trees),)
     out = text_of(snapshot(agents, repos), 80, height=24, watch=True)
     assert all(f"● w{i}" in out for i in range(9)) and "more agents" not in out
@@ -405,13 +371,10 @@ def test_the_selected_agent_is_always_on_screen(height: int) -> None:
     ids = [a.id for a in agents]
     top, previous_last = None, 0
     for chosen in [*ids, *reversed(ids)]:
-        console = Console(width=80, file=io.StringIO(), color_system=None)
         shown, rows = render_layout(
             snapshot(agents), width=80, height=height, watch=True, selected=chosen, top=top
         )
-        with console.capture() as captured:
-            console.print(shown)
-        lines = captured.get().splitlines()
+        lines = plain(shown, 80).splitlines()
         assert len(lines) <= height and chosen in rows.values()
         assert all(lines[row].startswith("● " + i.removeprefix("id-")) for row, i in rows.items())
         first, last = ids.index(rows[min(rows)]), ids.index(rows[max(rows)])
@@ -431,3 +394,69 @@ def test_codex_agents_are_marked_at_every_width(width: int) -> None:
     (row,) = [line for line in text.splitlines() if line.startswith("● a-long")]
     assert " codex " in row
     assert text.count("codex") == 1
+
+
+def hostile_snapshot() -> Snapshot:
+    wt = make_worktree("x", label=f"wt{ESC}", branch=f"feat{ESC}", agent_ids=("a",))
+    agent = make_agent(
+        name=f"name{ESC}",
+        status_text=f"running Evil{ESC}",
+        status_since=NOW,
+        cwd=Path(f"/elsewhere/dir{ESC}"),
+        last_activity_at=NOW,
+        started_at=NOW,
+    )
+    activity = (
+        Activity(
+            "1", "a", None, NOW, "n", "blue", f"Tool{ESC}", f"/f{ESC}", "file", None, None, None
+        ),
+        Activity(
+            "2", "a", None, NOW, "n", "blue", "Read", "/r/x/f", "file", "/r/.git", "/r/x", f"f{ESC}"
+        ),
+    )
+    repo = Repo("/r/.git", Path("/r"), f"repo{ESC}", "#60a5fa", f"main{ESC}", (wt,))
+    return make_snapshot((agent,), activity=activity, repos=(repo,), notices=(ESC,))
+
+
+@pytest.mark.parametrize("width", [110, 70, 50])
+def test_no_escape_sequence_reaches_the_terminal(width: int) -> None:
+    out = plain(render_snapshot(hostile_snapshot(), width=width), width)
+    assert "\x1b" not in out and "\x07" not in out
+    assert "pwned" not in out  # the whole OSC sequence goes, payload included
+    assert "name" in out and "repo" in out  # the surrounding text survives
+
+
+def test_unpaired_surrogates_are_safe(claude_home: Path, capsys) -> None:
+    from agentview.cli import _print_json
+    from agentview.paths import sanitize_display
+
+    assert sanitize_display("a\ud800b") == "a\ufffdb"
+    snap = replace(hostile_snapshot(), notices=("lone \ud800 surrogate",))
+    _print_json(snap)
+    out = capsys.readouterr().out
+    assert json.loads(out)["notices"] == ["lone \ud800 surrogate"]
+    assert out.isascii()
+
+
+def _busy_snapshot(notices: tuple[str, ...] = ()) -> Snapshot:
+    base = hostile_snapshot()
+    template = base.repos[0].worktrees[0]
+    worktrees = tuple(replace(template, id=f"/r/w{i}", label=f"w{i}") for i in range(12))
+    repo = Repo("/r/.git", Path("/r"), "big", "#60a5fa", "main", worktrees)
+    agents = tuple(replace(base.agents[0], id=f"a{i}") for i in range(10))
+    return replace(base, agents=agents, activity=base.activity * 10, repos=(repo,), notices=notices)
+
+
+EMPTY = make_snapshot()
+
+
+@pytest.mark.parametrize("height", range(12, 41))
+@pytest.mark.parametrize(
+    "snap",
+    [EMPTY, replace(EMPTY, notices=("n",)), _busy_snapshot(), _busy_snapshot(("n",))],
+    ids=["empty", "empty-notice", "busy", "busy-notice"],
+)
+def test_output_never_exceeds_the_height(snap: Snapshot, height: int) -> None:
+    lines = text_of(snap, 100, height, watch=True).rstrip("\n").splitlines()
+    assert len(lines) <= height
+    assert not any("… 0 more" in line for line in lines)

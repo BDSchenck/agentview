@@ -22,8 +22,10 @@ from agentview.sources.transcripts import open_regular
 
 MAX_REGISTRY_BYTES = 64 * 1024
 MAX_PID = 2**31 - 1  # pid_t is a signed 32-bit integer on POSIX
-# Session ids name transcript files, so only plain file-name characters are accepted.
+# Session ids name transcript files, so only plain file-name characters are accepted. Those that
+# Claude Code and Codex really use are UUIDs.
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 JOB_ID = re.compile(r"[0-9a-f]{8}")  # the short id `claude --bg` prints and `claude stop` takes
 _LIVENESS_RANK = {"alive": 0, "unknown": 1, "dead": 2}
 
@@ -81,20 +83,29 @@ if sys.platform == "win32":  # the ctypes Windows API only exists there
             kernel32.CloseHandle(handle)
 
 
+def process_start(pid: int) -> tuple[str, bool] | None:
+    """When a process started, as Linux words it, and whether it has ended and only waits to be
+    collected by its parent. ``None``: no such process, or another system."""
+    if sys.platform != "linux":
+        return None
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    fields = text.rpartition(")")[2].split()  # the name before ")" may hold spaces
+    return (fields[19], fields[0] in ("Z", "X")) if len(fields) > 19 else None
+
+
 def pid_reused(pid: int, recorded_start: Any) -> bool:
     """True when ``pid`` now belongs to a different process than the one that was recorded.
 
     After a power cut, session files are left behind and low pids are soon handed out again.
     Claude Code records its start time as Linux reports it, so there the two can be compared.
     """
-    if sys.platform != "linux" or not isinstance(recorded_start, str):
+    process = process_start(pid)
+    if process is None or not isinstance(recorded_start, str):
         return False
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        started = stat.rpartition(")")[2].split()[19]  # the name before ")" may hold spaces
-    except (OSError, IndexError):
-        return False
-    return recorded_start.isdigit() and started.isdigit() and recorded_start != started
+    return recorded_start.isdigit() and process[0].isdigit() and recorded_start != process[0]
 
 
 def ms_to_datetime(value: Any) -> datetime | None:
@@ -138,7 +149,6 @@ def parse_registry_entry(data: Any, liveness: Callable[[int], Liveness]) -> Sess
         started_at=ms_to_datetime(data.get("startedAt")),
         updated_at=ms_to_datetime(data.get("updatedAt")),
         status_updated_at=ms_to_datetime(data.get("statusUpdatedAt")),
-        version=optional_str(data.get("version")),
         liveness="dead" if pid_reused(pid, data.get("procStart")) else liveness(pid),
         # A background job's id is the start of its session id; any other value is not trusted
         # (opening a session by it could open the wrong one).

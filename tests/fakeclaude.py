@@ -1,4 +1,4 @@
-"""A stand-in for the ``claude`` CLI, shaped like what Phase 0 observed on Claude Code 2.1.332.
+"""A stand-in for the ``claude`` CLI, shaped like Claude Code 2.1.332's real output.
 
 It answers ``--help``, ``--bg``, ``agents --json --all``, ``stop`` and ``rm``, and keeps the
 session registry in a temporary Claude home up to date, the way Claude Code does.
@@ -37,6 +37,7 @@ class FakeClaude:
     help_text: str = "Usage: claude [options] [prompt]\n  --bg, --background  Start ...\n"
     on_stop: Callable[[Job], None] | None = None
     stop_works: bool = True
+    stop_fails: bool = False
     counter: int = 0
 
     def __call__(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
@@ -54,6 +55,8 @@ class FakeClaude:
                 return self._fail(f"No session matching '{args[1]}'.")
             if not job.running:  # unlike rm, stop does not take an exited session
                 return self._fail(f"Session {args[1]} has already exited.")
+            if self.stop_fails:
+                return self._fail("no")
             if self.stop_works:
                 if self.on_stop:
                     self.on_stop(job)

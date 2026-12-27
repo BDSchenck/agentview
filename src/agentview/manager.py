@@ -24,17 +24,18 @@ from pathlib import Path
 
 from agentview.cli import parse_interval
 from agentview.colors import MANAGER_COLOR
-from agentview.paths import claude_home, project_slug, sanitize_display
+from agentview.errors import EXIT_UNAVAILABLE
+from agentview.model import MANAGER_NAME
+from agentview.paths import (
+    batch_file_unsafe,
+    claude_home,
+    configured_roots,
+    project_slug,
+    sanitize_display,
+)
 from agentview.sources.sessions import SESSION_ID, SessionReader
 from agentview.sources.transcripts import TAIL_WINDOWS, iter_tail_records
 
-EXIT_UNAVAILABLE = 3
-EXIT_INTERRUPTED = 130
-SESSION_NAME = "agentmanager"
-
-# Windows runs .cmd/.bat files through cmd.exe even from an argument list, and cmd.exe still
-# interprets these characters, so arguments containing them are never passed to a batch file.
-_BATCH_UNSAFE = re.compile(r'["%!^&|<>\r\n]')
 _POWERSHELL_PLAIN = re.compile(r"[A-Za-z0-9_\-./:\\=]+")
 
 
@@ -109,7 +110,7 @@ def last_conversation(home: Path, cwd: Path) -> str | None:
                 name = record.get("agentName")
             elif record.get("type") == "assistant":
                 answered = True
-        if name == SESSION_NAME and answered:
+        if name == MANAGER_NAME and answered:
             return path.stem
     return None
 
@@ -131,7 +132,7 @@ def claude_command(
     """The foreground agentmanager session. Its opening prompt is ``/color``, which Claude Code
     runs locally, without a model request. ``remote_control`` is the name to show on other
     devices; an empty string leaves the name to Claude Code."""
-    command = [claude, "-n", SESSION_NAME]
+    command = [claude, "-n", MANAGER_NAME]
     if resume is not None:
         command += ["--resume", resume]
     if remote_control is not None:
@@ -141,13 +142,6 @@ def claude_command(
     if not ask_permissions:
         command.append("--dangerously-skip-permissions")
     return [*command, "--append-system-prompt-file", str(brief), f"/color {MANAGER_COLOR}"]
-
-
-def batch_file_unsafe(command: Sequence[str]) -> bool:
-    """True when ``command`` runs a Windows batch file and any part of it is unsafe for cmd.exe."""
-    if not command[0].lower().endswith((".cmd", ".bat")):
-        return False
-    return any(_BATCH_UNSAFE.search(part) for part in command)
 
 
 def display_command(command: Sequence[str], *, windows: bool | None = None) -> str:
@@ -310,8 +304,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str]) -> int:
-    from agentview.paths import configured_roots
-
     args = build_parser().parse_args(argv)
     cwd = Path.cwd()
     return launch(

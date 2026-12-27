@@ -19,11 +19,11 @@ from pathlib import Path
 from agentview.colors import MANAGER_COLOR, agent_color, repo_color
 from agentview.model import (
     ATTENTION_ORDER,
+    MANAGER_NAME,
     QUIET_AFTER,
     SCHEMA_VERSION,
     Activity,
     Agent,
-    AgentColor,
     AgentStatus,
     JobState,
     Outcome,
@@ -38,11 +38,11 @@ from agentview.model import (
     attention,
 )
 from agentview.paths import is_dir, is_within, normalize_path, sanitize_display
-from agentview.sources.codex import CodexReader, CodexSession, subagent_running
+from agentview.sources.codex import CodexReader, subagent_running
 from agentview.sources.git import GitReader, RepoState, in_linked_worktree
 from agentview.sources.jobs import BackgroundJob, JobReader
 from agentview.sources.sessions import SessionReader, pid_liveness, without_shared_jobs
-from agentview.sources.transcripts import TranscriptReader
+from agentview.sources.transcripts import TranscriptReader, modified_at
 from agentview.sources.usage import UsageLedger
 
 MAX_ACTIVITY = 100
@@ -64,7 +64,6 @@ _OUTCOME_ORDER = {outcome: index for index, outcome in enumerate(OUTCOME_TEXT)}
 # kinds (SDK jobs and the like) are only shown with --all.
 VISIBLE_KINDS = ("interactive", "bg")
 TODAY_SCAN_SECONDS = 10.0  # how often TODAY looks for transcripts of sessions that have ended
-MANAGER_NAME = "agentmanager"  # pinned first; presentation only, never authority
 
 
 @dataclass(frozen=True)
@@ -72,7 +71,34 @@ class _Place:
     repo_id: str
     worktree_id: str
     path: Path
-    label: str
+
+
+@dataclass(frozen=True)
+class _Session:
+    """A session to show and what was read about it, whichever CLI it belongs to."""
+
+    record: SessionRecord
+    summary: TranscriptSummary
+    # Every subagent written to recently, and whether it is running. Running ones are listed under
+    # their agent; finished ones still contribute their tool calls to ACTIVITY.
+    subagents: list[tuple[Subagent, TranscriptSummary, bool]]
+    subagents_wrote: datetime | None = None  # Codex; Claude Code's are asked for when needed
+    # Background agents only.
+    job_state: JobState | None = None
+    job_waiting_for: str | None = None
+    task: str | None = None
+
+    @property
+    def id(self) -> str:
+        return self.record.session_id
+
+    @property
+    def cwd(self) -> Path:
+        """Where it works. The transcript is more current than the folder it was started in."""
+        latest = self.summary.latest_cwd
+        if latest is None or (self.record.liveness == "dead" and not is_dir(latest)):
+            return self.record.cwd
+        return latest
 
 
 def session_status(record: SessionRecord) -> AgentStatus:
@@ -96,11 +122,14 @@ def _status_text(status: AgentStatus, doing: str | None) -> str:
     }[status]
 
 
-def _rest_order(agent: Agent) -> int:
-    """Among ended agents: by what they left. Those without an outcome come last."""
-    if attention(agent) not in ("to_check", "to_close", "rest"):
-        return 0
-    return _OUTCOME_ORDER[agent.outcome] if agent.outcome else len(_OUTCOME_ORDER)
+def _urgency(agent: Agent) -> tuple[int, int, int, str, str]:
+    """The order of AGENTS, after agentmanager. Among ended agents: by what they left; those
+    without an outcome come last."""
+    wanted, left = attention(agent), 0
+    if wanted in ("to_check", "to_close", "rest"):
+        left = _OUTCOME_ORDER[agent.outcome] if agent.outcome else len(_OUTCOME_ORDER)
+    status = _STATUS_ORDER[agent.status]
+    return ATTENTION_ORDER[wanted], left, status, agent.name.casefold(), agent.id
 
 
 def job_outcome(
@@ -175,14 +204,47 @@ class SnapshotBuilder:
     ) -> Snapshot:
         """A snapshot at ``now``."""
         records, notices = self.sessions.read()
-        notes: list[str] = list(notices)
+        sessions, more = self._sessions(records, now)
+        states, git_notices = self._measure(sessions, refresh_all)
+        repos, places = _label_repos(states)
+        worktrees = {wt.id: wt for repo in repos for wt in repo.worktrees}
+        names = _agent_names(sessions)
+        agents: list[Agent] = []
+        activity: list[Activity] = []
+        for session in sessions:
+            agent = self._agent(session, names[session.id], worktrees, places, now)
+            agents.append(agent)
+            activity += _calls(session, agent, places)
+        managers = {s.id for s in sessions if s.record.name == MANAGER_NAME}
+        agents.sort(key=lambda a: (a.id not in managers, _urgency(a)))
+        activity.sort(key=lambda a: a.id)
+        activity.sort(
+            key=lambda a: a.timestamp or datetime.min.replace(tzinfo=timezone.utc), reverse=True
+        )
+        return Snapshot(
+            schema_version=SCHEMA_VERSION,
+            generated_at=now,
+            demo=demo,
+            agents=tuple(agents),
+            activity=tuple(activity[:MAX_ACTIVITY]),
+            repos=_attach_agents(repos, agents),
+            today=self._today(records, {s.id: s.summary.path for s in sessions}, now),
+            notices=tuple(dict.fromkeys((*notices, *more, *git_notices))),
+        )
+
+    # ---------------------------------------------------------------- sessions
+
+    def _sessions(
+        self, records: Sequence[SessionRecord], now: datetime
+    ) -> tuple[list[_Session], list[str]]:
+        """The sessions to show, and notices."""
+        jobs, job_notices = self._jobs(records)
+        notes = list(job_notices)
         visible = [
             r
             for r in records
             if self.include_all or (r.kind in VISIBLE_KINDS and r.liveness != "dead")
         ]
-        jobs, job_notes = self._jobs(records)
-        notes.extend(job_notes)
         ended = self._without_session(jobs, {r.session_id for r in visible})
         if ended:
             # A job id that fits several sessions must open none of them, listed ones included.
@@ -192,195 +254,47 @@ class SnapshotBuilder:
         unknown = sum(1 for r in visible if r.liveness == "unknown")
         if unknown:
             notes.append(f"could not check whether {unknown} session(s) are still running")
-        codex_names = self.codex_names()
-        codex, codex_children, codex_notes = self._codex(now, codex_names)
-        notes.extend(codex_notes)
-        visible += [s.record(codex_names.get(sid)) for sid, s in codex.items()]
+        claude = [self._claude_session(r, jobs.get(r.session_id), now) for r in visible]
+        codex, codex_notices = self._codex_sessions(now)
+        return [*claude, *codex], [*notes, *codex_notices]
 
-        summaries: dict[str, TranscriptSummary] = {}
-        # Every subagent written to recently, as (subagent, summary, running). Running ones are
-        # listed under their agent; finished ones still contribute their tool calls to ACTIVITY.
-        recent: dict[str, list[tuple[Subagent, TranscriptSummary, bool]]] = {}
-        for record in visible:
-            if record.provider == "codex":
-                sid = record.session_id
-                summaries[sid] = codex[sid].summary
-                recent[sid] = [
-                    (s.subagent(sid), s.summary, subagent_running(s, now))
-                    for s in codex_children
-                    if s.meta.root_id == sid
-                ]
+    def _claude_session(
+        self, record: SessionRecord, job: BackgroundJob | None, now: datetime
+    ) -> _Session:
+        path = self.transcripts.locate(record)
+        alive, background = record.liveness != "dead", record.kind == "bg"
+        return _Session(
+            record,
+            self.transcripts.summarize(path),
+            self.transcripts.recent_subagents(record, path, now) if alive else [],
+            job_state=job.state if job and background else None,
+            job_waiting_for=job.waiting_for if job and background else None,
+            task=self.transcripts.first_prompt(path) if background else None,
+        )
+
+    def _codex_sessions(self, now: datetime) -> tuple[list[_Session], tuple[str, ...]]:
+        if self.codex is None:
+            return [], ()
+        names = self.codex_names()
+        found, notices = self.codex.read(now, requested=names.keys(), include_all=self.include_all)
+        sessions = []
+        for session in found:
+            if session.meta.kind == "subagent":
                 continue
-            path = self.transcripts.locate(record)
-            summaries[record.session_id] = self.transcripts.summarize(path)
-            alive = record.liveness != "dead"
-            recent[record.session_id] = (
-                self.transcripts.recent_subagents(record, path, now) if alive else []
-            )
-        subagents = {
-            sid: [(sub, summary) for sub, summary, running in subs if running]
-            for sid, subs in recent.items()
-        }
-
-        def effective_cwd(record: SessionRecord) -> Path:
-            latest = summaries[record.session_id].latest_cwd
-            if latest is None or (record.liveness == "dead" and not is_dir(latest)):
-                return record.cwd
-            return latest
-
-        cwds = [effective_cwd(r) for r in visible]
-        cwds += [s.cwd for subs in subagents.values() for s, _ in subs if s.cwd]
-        # When agents arrive, leave or move, worktrees have usually been added or removed with
-        # them: rediscover now instead of waiting out the discovery cache.
-        topology = frozenset((r.session_id, normalize_path(effective_cwd(r))) for r in visible)
-        if self._topology is not None and topology != self._topology:
-            self.git.forget_discovery()
-        self._topology = topology
-        repo_states, git_notes = self.git.collect(cwds, self.roots, refresh_all=refresh_all)
-        notes.extend(git_notes)
-
-        repos, places = _label_repos(repo_states)
-
-        def place_of(path: Path | None) -> _Place | None:
-            if path is None:
-                return None
-            best: _Place | None = None
-            for place in places:
-                if is_within(path, place.path) and (
-                    best is None or len(normalize_path(place.path)) > len(normalize_path(best.path))
-                ):
-                    best = place
-            return best
-
-        worktrees = {wt.id: wt for repo in repos for wt in repo.worktrees}
-        names = _agent_names(visible, summaries)
-        agents: list[Agent] = []
-        activity: list[Activity] = []
-        for record in visible:
-            summary = summaries[record.session_id]
-            status = session_status(record)
-            cwd = effective_cwd(record)
-            place = place_of(cwd)
-            name = names[record.session_id]
-            is_manager = record.name == MANAGER_NAME
-            color = MANAGER_COLOR if is_manager else agent_color(record.session_id)
-            subs = tuple(
-                replace(sub, worktree_id=(p.worktree_id if (p := place_of(sub.cwd)) else None))
-                for sub, _ in subagents[record.session_id]
-            )
-            background = record.kind == "bg"
-            job = jobs.get(record.session_id) if background else None
-            state = job.state if job else None
-            if record.provider == "codex":
-                state, task = codex[record.session_id].job_state, codex[record.session_id].task
-            else:
-                task = self.transcripts.first_prompt(summary.path) if background else None
-            outcome = job_outcome(
-                status, state, worktrees.get(place.worktree_id) if place else None
-            )
-            waiting_for = record.waiting_for
-            if waiting_for is None and job and outcome == "needs_you":
-                waiting_for = job.waiting_for
-            # "needs you 6h" must be the time it began to wait, so no stand-in is used for it.
-            since = record.status_updated_at
-            if since is None and status != "waiting" and outcome != "needs_you":
-                since = record.updated_at
-            if since is None and record.liveness == "dead":
-                since = summary.latest_at
-            agents.append(
-                Agent(
-                    id=record.session_id,
-                    job_id=record.job_id,
-                    pid=record.pid or None,
-                    name=name,
-                    color=color,
-                    kind=record.kind,
-                    provider=record.provider,
-                    liveness=record.liveness,
-                    status=status,
-                    status_text=_status_text(status, summary.doing),
-                    status_since=since,
-                    waiting_for=(
-                        sanitize_display(waiting_for, limit=200) or None if waiting_for else None
-                    ),
-                    cwd=cwd,
-                    repo_id=place.repo_id if place else None,
-                    worktree_id=place.worktree_id if place else None,
-                    latest_prompt=summary.latest_prompt,
-                    latest_prompt_at=summary.latest_prompt_at,
-                    last_activity_at=summary.latest_at,
-                    started_at=record.started_at,
-                    subagents=subs,
-                    context_tokens=summary.context_tokens,
-                    job_state=state,
-                    outcome=outcome,
-                    outcome_text=OUTCOME_TEXT[outcome] if outcome else None,
-                    task=task,
-                    result=summary.closing_text if outcome not in (None, "working") else None,
-                    quiet_since=(
-                        self._last_sign(record, summary, now, codex_children)
-                        if status == "busy"
-                        else None
-                    ),
+            root = session.meta.thread_id
+            children = [s for s in found if s.meta.kind == "subagent" and s.meta.root_id == root]
+            wrote = [s.updated_at for s in children if s.updated_at is not None]
+            sessions.append(
+                _Session(
+                    session.record(names.get(root)),
+                    session.summary,
+                    [(s.subagent(root), s.summary, subagent_running(s, now)) for s in children],
+                    subagents_wrote=max(wrote, default=None),
+                    job_state=session.job_state,
+                    task=session.task,
                 )
             )
-            producers = [(None, name, summary)] + [
-                (sub.id, f"{name}/{sub.name}", sub_summary)
-                for sub, sub_summary, _running in recent[record.session_id]
-            ]
-            for sub_id, label, source in producers:
-                for call in source.tools:
-                    activity.append(
-                        _activity(record.session_id, sub_id, label, color, call, place_of)
-                    )
-
-        managers = {r.session_id for r in visible if r.name == MANAGER_NAME}
-        agents.sort(
-            key=lambda a: (
-                a.id not in managers,
-                ATTENTION_ORDER[attention(a)],
-                _rest_order(a),
-                _STATUS_ORDER[a.status],
-                a.name.casefold(),
-                a.id,
-            )
-        )
-        activity.sort(key=lambda a: a.id)
-        activity.sort(
-            key=lambda a: a.timestamp or datetime.min.replace(tzinfo=timezone.utc), reverse=True
-        )
-
-        repos = _attach_agents(repos, agents)
-        today = self._today(records, summaries, now)
-        return Snapshot(
-            schema_version=SCHEMA_VERSION,
-            generated_at=now,
-            demo=demo,
-            agents=tuple(agents),
-            activity=tuple(activity[:MAX_ACTIVITY]),
-            repos=repos,
-            today=today,
-            notices=tuple(dict.fromkeys(notes)),
-        )
-
-    def _last_sign(
-        self,
-        record: SessionRecord,
-        summary: TranscriptSummary,
-        now: datetime,
-        codex_children: Sequence[CodexSession],
-    ) -> datetime | None:
-        """When a session or any of its subagents last did something that was recorded. Unknown
-        without a dated transcript record: silence cannot be told from a file we cannot read."""
-        if summary.path is None or summary.latest_at is None:
-            return None
-        signs = [summary.latest_at, record.status_updated_at, record.updated_at]
-        if record.provider == "codex":
-            signs += [s.updated_at for s in codex_children if s.meta.root_id == record.session_id]
-        # Only asked when it matters: a subagent can be at work while its parent waits for it.
-        elif now - summary.latest_at > QUIET_AFTER:
-            signs.append(self.transcripts.subagents_written_at(summary.path, record.session_id))
-        return max(sign for sign in signs if sign is not None)
+        return sessions, notices
 
     def _jobs(
         self, records: Sequence[SessionRecord]
@@ -394,19 +308,6 @@ class SnapshotBuilder:
         )
         jobs, notices = self.jobs.read(changes)
         return {job.session_id: job for job in jobs}, notices
-
-    def _codex(
-        self, now: datetime, names: Mapping[str, str]
-    ) -> tuple[dict[str, CodexSession], list[CodexSession], tuple[str, ...]]:
-        """Codex sessions by id, their recent subagents, and notices."""
-        if self.codex is None:
-            return {}, [], ()
-        sessions, notices = self.codex.read(
-            now, requested=names.keys(), include_all=self.include_all
-        )
-        children = [s for s in sessions if s.meta.kind == "subagent"]
-        others = {s.meta.thread_id: s for s in sessions if s.meta.kind != "subagent"}
-        return others, children, notices
 
     def _without_session(
         self, jobs: dict[str, BackgroundJob], shown: set[str]
@@ -432,7 +333,6 @@ class SnapshotBuilder:
                 started_at=job.started_at,
                 updated_at=None,
                 status_updated_at=None,
-                version=None,
                 liveness=pid_liveness(job.pid) if job.pid else "dead",
                 job_id=job.job_id,
             )
@@ -445,10 +345,103 @@ class SnapshotBuilder:
             kept.append(record)
         return kept
 
+    # ---------------------------------------------------------------- worktrees
+
+    def _measure(
+        self, sessions: Sequence[_Session], refresh_all: bool
+    ) -> tuple[tuple[RepoState, ...], tuple[str, ...]]:
+        """The repositories around the sessions and their running subagents, and notices."""
+        cwds = [s.cwd for s in sessions]
+        cwds += [
+            sub.cwd for s in sessions for sub, _, running in s.subagents if running and sub.cwd
+        ]
+        # When agents arrive, leave or move, worktrees have usually been added or removed with
+        # them: rediscover now instead of waiting out the discovery cache.
+        topology = frozenset((s.id, normalize_path(s.cwd)) for s in sessions)
+        if self._topology is not None and topology != self._topology:
+            self.git.forget_discovery()
+        self._topology = topology
+        return self.git.collect(cwds, self.roots, refresh_all=refresh_all)
+
+    # ---------------------------------------------------------------- agents
+
+    def _agent(
+        self,
+        session: _Session,
+        name: str,
+        worktrees: Mapping[str, Worktree],
+        places: Sequence[_Place],
+        now: datetime,
+    ) -> Agent:
+        record, summary = session.record, session.summary
+        place = _place_of(session.cwd, places)
+        status = session_status(record)
+        outcome = job_outcome(
+            status, session.job_state, worktrees[place.worktree_id] if place else None
+        )
+        waiting_for = record.waiting_for
+        if waiting_for is None and outcome == "needs_you":
+            waiting_for = session.job_waiting_for
+        # "needs you 6h" must be the time it began to wait, so no stand-in is used for it.
+        since = record.status_updated_at
+        if since is None and status != "waiting" and outcome != "needs_you":
+            since = record.updated_at
+        if since is None and record.liveness == "dead":
+            since = summary.latest_at
+        subagents = []
+        for sub, _, running in session.subagents:
+            if running:
+                at = _place_of(sub.cwd, places)
+                subagents.append(replace(sub, worktree_id=at.worktree_id if at else None))
+        return Agent(
+            id=session.id,
+            job_id=record.job_id,
+            pid=record.pid or None,
+            name=name,
+            color=MANAGER_COLOR if record.name == MANAGER_NAME else agent_color(session.id),
+            kind=record.kind,
+            provider=record.provider,
+            liveness=record.liveness,
+            status=status,
+            status_text=_status_text(status, summary.doing),
+            status_since=since,
+            waiting_for=sanitize_display(waiting_for or "", limit=200) or None,
+            cwd=session.cwd,
+            repo_id=place.repo_id if place else None,
+            worktree_id=place.worktree_id if place else None,
+            latest_prompt=summary.latest_prompt,
+            latest_prompt_at=summary.latest_prompt_at,
+            last_activity_at=summary.latest_at,
+            started_at=record.started_at,
+            subagents=tuple(subagents),
+            context_tokens=summary.context_tokens,
+            job_state=session.job_state,
+            outcome=outcome,
+            outcome_text=OUTCOME_TEXT[outcome] if outcome else None,
+            task=session.task,
+            result=summary.closing_text if outcome not in (None, "working") else None,
+            quiet_since=self._last_sign(session, now) if status == "busy" else None,
+        )
+
+    def _last_sign(self, session: _Session, now: datetime) -> datetime | None:
+        """When a session or any of its subagents last did something that was recorded. Unknown
+        without a dated transcript record: silence cannot be told from a file we cannot read."""
+        record, summary = session.record, session.summary
+        if summary.path is None or summary.latest_at is None:
+            return None
+        signs = [summary.latest_at, record.status_updated_at, record.updated_at]
+        signs.append(session.subagents_wrote)
+        # Only asked when it matters: a subagent can be at work while its parent waits for it.
+        if record.provider == "claude" and now - summary.latest_at > QUIET_AFTER:
+            signs.append(self.transcripts.subagents_written_at(summary.path, session.id))
+        return max(sign for sign in signs if sign is not None)
+
+    # ---------------------------------------------------------------- today
+
     def _today(
         self,
         records: Sequence[SessionRecord],
-        summaries: dict[str, TranscriptSummary],
+        transcripts: Mapping[str, Path | None],
         now: datetime,
     ) -> Today:
         """Totals for the local day. A session counts when it is live, was seen live earlier
@@ -462,8 +455,7 @@ class SnapshotBuilder:
             self._seen_today = (local_date, seen)
         files = dict(self._transcripts_today(local_date))  # transcript -> its session
         for record in live:  # remembered by id: counted even without a transcript
-            summary = summaries.get(record.session_id)
-            path = summary.path if summary else None
+            path = transcripts.get(record.session_id)
             seen[record.session_id] = path or seen.get(record.session_id)
         for session_id, parent in seen.items():  # fresher than the scan, which is cached
             if parent is None:
@@ -478,11 +470,8 @@ class SnapshotBuilder:
         return Today(local_date, agents, totals.tool_calls, totals.tokens_in, totals.tokens_out)
 
     def _modified_on(self, path: Path, day: date) -> bool:
-        try:
-            modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
-            return modified.astimezone(self.local_tz).date() == day
-        except (OSError, OverflowError, ValueError):
-            return False
+        modified = modified_at(path)
+        return modified is not None and self.usage.local_date(modified) == day
 
     def _transcripts_today(self, day: date) -> dict[Path, str]:
         """Every transcript and subagent transcript written to today, with its session's id.
@@ -519,15 +508,12 @@ def _entries(directory: Path) -> list[os.DirEntry[str]]:
         return []
 
 
-def _agent_names(
-    records: list[SessionRecord], summaries: dict[str, TranscriptSummary]
-) -> dict[str, str]:
+def _agent_names(sessions: Sequence[_Session]) -> dict[str, str]:
     base: dict[str, str] = {}
-    for record in records:
-        raw = record.name or summaries[record.session_id].title or f"agent-{record.session_id[:8]}"
-        base[record.session_id] = (
-            sanitize_display(raw, limit=120) or f"agent-{record.session_id[:8]}"
-        )
+    for session in sessions:
+        fallback = f"agent-{session.id[:8]}"
+        name = session.record.name or session.summary.title or fallback
+        base[session.id] = sanitize_display(name, limit=120) or fallback
     counts = Counter(base.values())
     return {sid: (f"{name}-{sid[-6:]}" if counts[name] > 1 else name) for sid, name in base.items()}
 
@@ -584,7 +570,7 @@ def _label_repos(states: tuple[RepoState, ...]) -> tuple[tuple[Repo, ...], list[
                 )
             )
             if not entry.is_bare:
-                places.append(_Place(state.id, wt_id, entry.path, wt_label))
+                places.append(_Place(state.id, wt_id, entry.path))
         repos.append(
             Repo(state.id, state.path, label, repo_color(index), state.trunk, tuple(worktrees))
         )
@@ -606,13 +592,22 @@ def _attach_agents(repos: tuple[Repo, ...], agents: list[Agent]) -> tuple[Repo, 
     return tuple(result)
 
 
+def _place_of(path: Path | None, places: Sequence[_Place]) -> _Place | None:
+    """The innermost worktree that contains ``path``."""
+    around = [place for place in places if path is not None and is_within(path, place.path)]
+    return max(around, key=lambda place: len(place.worktree_id), default=None)
+
+
+def _calls(session: _Session, agent: Agent, places: Sequence[_Place]) -> list[Activity]:
+    """The recent tool calls of an agent and its subagents."""
+    calls = [_activity(agent, None, call, places) for call in session.summary.tools]
+    for sub, summary, _ in session.subagents:
+        calls += [_activity(agent, sub, call, places) for call in summary.tools]
+    return calls
+
+
 def _activity(
-    session_id: str,
-    sub_id: str | None,
-    label: str,
-    color: AgentColor,
-    call: ToolCall,
-    place_of: Callable[[Path | None], _Place | None],
+    agent: Agent, sub: Subagent | None, call: ToolCall, places: Sequence[_Place]
 ) -> Activity:
     place = None
     relative = None
@@ -620,18 +615,18 @@ def _activity(
         target_path = Path(call.target)
         if not target_path.is_absolute() and call.cwd is not None:
             target_path = call.cwd / target_path
-        place = place_of(target_path)
+        place = _place_of(target_path, places)
         if place is not None:
             relative = _relative(target_path, place.path)
     if place is None:
-        place = place_of(call.cwd)
+        place = _place_of(call.cwd, places)
     return Activity(
-        id=f"{session_id}/{sub_id.split('/')[-1] if sub_id else 'main'}/{call.id}",
-        session_id=session_id,
-        subagent_id=sub_id,
+        id=f"{agent.id}/{sub.id.split('/')[-1] if sub else 'main'}/{call.id}",
+        session_id=agent.id,
+        subagent_id=sub.id if sub else None,
         timestamp=call.timestamp,
-        agent_name=label,
-        agent_color=color,
+        agent_name=f"{agent.name}/{sub.name}" if sub else agent.name,
+        agent_color=agent.color,
         tool=call.tool,
         target=call.target,
         target_kind=call.target_kind,

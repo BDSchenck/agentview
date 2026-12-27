@@ -7,7 +7,6 @@ appended since the previous refresh.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, tzinfo
@@ -18,6 +17,7 @@ from agentview.sources.transcripts import (
     MAX_LINE_BYTES,
     is_subagent_transcript,
     open_regular,
+    parse_record,
     parse_timestamp,
 )
 
@@ -60,7 +60,7 @@ class UsageLedger:
         self._day: date | None = None
         self._streams: dict[Path, _Stream] = {}
 
-    def _local_date(self, moment: datetime) -> date | None:
+    def local_date(self, moment: datetime) -> date | None:
         try:
             return moment.astimezone(self._tz).date()
         except (OverflowError, OSError, ValueError):  # e.g. year 1 in a zone west of UTC
@@ -68,7 +68,7 @@ class UsageLedger:
 
     def update(self, paths: Iterable[Path], now: datetime) -> UsageTotals:
         """Read whatever is new in ``paths`` and return today's totals across them."""
-        today = self._local_date(now)
+        today = self.local_date(now)
         if today != self._day:
             self._day = today
             self._streams.clear()
@@ -127,16 +127,13 @@ class UsageLedger:
             return
 
     def _account(self, line: bytes, stream: _Stream, *, sidechains: bool) -> None:
-        try:
-            record = json.loads(line)
-        except (ValueError, RecursionError):
-            return
-        if not isinstance(record, dict) or record.get("type") != "assistant":
+        record = parse_record(line)
+        if record is None or record.get("type") != "assistant":
             return
         if record.get("isSidechain") is True and not sidechains:
             return  # a subagent's record inside its parent's transcript
         at = parse_timestamp(record.get("timestamp"))
-        if at is None or self._local_date(at) != self._day:
+        if at is None or self.local_date(at) != self._day:
             return
         message = record.get("message")
         if not isinstance(message, dict):

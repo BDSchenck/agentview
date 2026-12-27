@@ -136,34 +136,33 @@ class _Caches:
 # --------------------------------------------------------------------------- parsers
 
 
+def worktree_records(listing: str) -> list[dict[str, str]]:
+    """``git worktree list --porcelain -z``: the attributes of each worktree, the main one first."""
+    records = []
+    for block in listing.split("\0\0"):
+        record = {
+            key: value for key, _, value in (line.partition(" ") for line in block.split("\0"))
+        }
+        if "worktree" in record:
+            records.append(record)
+    return records
+
+
 def parse_worktree_porcelain(data: bytes) -> tuple[WorktreeEntry, ...]:
-    """Parse ``git worktree list --porcelain -z``."""
-    entries: list[WorktreeEntry] = []
-    current: dict[str, object] = {}
-
-    def flush() -> None:
-        if "worktree" in current:
-            head = current.get("HEAD")
-            branch = current.get("branch")
-            entries.append(
-                WorktreeEntry(
-                    path=Path(str(current["worktree"])),
-                    head=None if not head or _ZERO_SHA.match(str(head)) else str(head),
-                    branch=_short_ref(str(branch)) if branch else None,
-                    is_bare="bare" in current,
-                    is_detached="detached" in current,
-                    is_prunable="prunable" in current,
-                )
+    """The readout's view of :func:`worktree_records`."""
+    entries = []
+    for record in worktree_records(data.decode("utf-8", errors="replace")):
+        head, branch = record.get("HEAD"), record.get("branch")
+        entries.append(
+            WorktreeEntry(
+                path=Path(record["worktree"]),
+                head=None if not head or _ZERO_SHA.match(head) else head,
+                branch=_short_ref(branch) if branch else None,
+                is_bare="bare" in record,
+                is_detached="detached" in record,
+                is_prunable="prunable" in record,
             )
-        current.clear()
-
-    for token in data.decode("utf-8", errors="replace").split("\0"):
-        if not token:
-            flush()
-            continue
-        key, _, value = token.partition(" ")
-        current[key] = value
-    flush()
+        )
     return tuple(entries)
 
 
@@ -273,10 +272,6 @@ class GitReader:
         self._cache = _Caches()
         self._env = git_environment()
         self._env.update(extra_env or {})  # the demo isolates its reads like its writes
-
-    def invalidate(self) -> None:
-        """Forget everything (used when the demo world is rebuilt)."""
-        self._cache = _Caches()
 
     def forget_discovery(self) -> None:
         """Rediscover repositories and worktrees on the next collect; keep measurements."""

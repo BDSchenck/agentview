@@ -5,8 +5,7 @@ holds identities and locations only: never the task, a transcript or anything fr
 Code's own files. It is evidence of ownership, not authority: close re-derives the expected
 branch and worktree and checks them against Git before touching anything.
 
-A Codex agent's record has one more key, ``codex``. A record without it is a Claude Code agent's,
-written exactly as before there were others.
+A Codex agent's record has one more key, ``codex``; one without it is a Claude Code agent's.
 """
 
 from __future__ import annotations
@@ -17,38 +16,42 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agentview.model import Provider
+from agentview.model import MANAGER_NAME, Provider
 from agentview.paths import is_file, normalize_path
+from agentview.sources.sessions import JOB_ID, UUID
 
 SCHEMA_VERSION = 1
 MAX_RECORD_BYTES = 16 * 1024
-LOCK_WAIT = 120.0  # how long a spawn or close waits for another one to finish
+LOCK_WAIT = 120.0  # how long a command waits for another one to finish
 LOCK_POLL = 0.25
 NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
-SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-JOB_ID = re.compile(r"[0-9a-f]{8}")
 RESERVED_NAMES = frozenset(
-    {"agentmanager", "con", "prn", "aux", "nul"}
+    {MANAGER_NAME, "con", "prn", "aux", "nul"}
     | {f"com{i}" for i in range(1, 10)}
     | {f"lpt{i}" for i in range(1, 10)}
 )
 BRANCH_PREFIX = "agentview/"
 _FIELDS = ("session_id", "job_id", "name", "repo", "common_dir", "worktree", "branch", "base")
+_CODEX_FIELDS = ("sandbox", "pid", "process_start", "run_directory")
 
 
 class RecordError(Exception):
     """A record could not be read, written or locked; the message is safe to show."""
 
 
+class LockError(RecordError):
+    """The lifecycle lock could not be taken."""
+
+
 @dataclass(frozen=True, slots=True)
 class CodexProcess:
-    """A Codex agent's latest ``codex exec`` run. The first three are ``None`` until it started."""
+    """A Codex agent's latest ``codex exec`` run. All but ``sandbox`` are ``None`` until it started."""
 
     sandbox: bool  # False: started with --no-sandbox, and so are its follow-ups
     pid: int | None = None
@@ -134,17 +137,9 @@ class ManagedStore:
         """Write atomically: a crash leaves the old record or the new one, never half of one."""
         _check(record)
         target = self.path_for(record.common_dir, record.name)
-        payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION}
-        for field in _FIELDS:
-            value = getattr(record, field)
-            payload[field] = value.as_posix() if isinstance(value, Path) else value
-        if (run := record.codex) is not None:
-            payload["codex"] = {
-                "sandbox": run.sandbox,
-                "pid": run.pid,
-                "process_start": run.process_start,
-                "run_directory": run.run_directory.as_posix() if run.run_directory else None,
-            }
+        payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION, **_plain(record, _FIELDS)}
+        if record.codex is not None:
+            payload["codex"] = _plain(record.codex, _CODEX_FIELDS)
         data = (json.dumps(payload, indent=2) + "\n").encode("ascii")
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -169,31 +164,25 @@ class ManagedStore:
             raise RecordError(f"could not delete the agent record {target}") from exc
 
     @contextmanager
-    def lock(
-        self,
-        *,
-        wait: float | None = None,
-        sleep: Callable[[float], None] = time.sleep,
-        monotonic: Callable[[], float] = time.monotonic,
-    ) -> Iterator[None]:
+    def lock(self) -> Iterator[None]:
         """One lifecycle command at a time per Claude home. Commands started together (an
-        agent's parallel tool calls) queue: each waits up to ``wait`` seconds for its turn."""
+        agent's parallel tool calls) queue: each waits up to ``lock_wait`` seconds for its turn."""
         path = self.directory / "lifecycle.lock"
-        deadline = monotonic() + (self.lock_wait if wait is None else wait)
+        deadline = time.monotonic() + self.lock_wait
         while True:
             try:
                 self.directory.mkdir(parents=True, exist_ok=True)
                 handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 break
             except FileExistsError:
-                if monotonic() >= deadline:
-                    raise RecordError(
+                if time.monotonic() >= deadline:
+                    raise LockError(
                         f"another agentview spawn, send or close is running (lock: {path}). If none "
                         "is, delete that file and retry."
                     ) from None
-                sleep(LOCK_POLL)
+                time.sleep(LOCK_POLL)
             except OSError as exc:
-                raise RecordError(f"could not create the lifecycle lock {path}") from exc
+                raise LockError(f"could not create the lifecycle lock {path}") from exc
         try:
             os.write(handle, f"{os.getpid()}\n".encode("ascii"))
             os.close(handle)
@@ -237,6 +226,11 @@ class ManagedStore:
         return record
 
 
+def _plain(part: ManagedAgent | CodexProcess, fields: Sequence[str]) -> dict[str, Any]:
+    values = {field: getattr(part, field) for field in fields}
+    return {k: v.as_posix() if isinstance(v, Path) else v for k, v in values.items()}
+
+
 def _text(value: Any) -> str:
     if not isinstance(value, str) or not value or "\0" in value:
         raise ValueError("expected a non-empty string")
@@ -248,12 +242,7 @@ def _optional(value: Any) -> str | None:
 
 
 def _codex(data: Any) -> CodexProcess:
-    if not isinstance(data, dict) or set(data) != {
-        "sandbox",
-        "pid",
-        "process_start",
-        "run_directory",
-    }:
+    if not isinstance(data, dict) or set(data) != set(_CODEX_FIELDS):
         raise ValueError("unknown Codex fields")
     directory = _optional(data["run_directory"])
     return CodexProcess(
@@ -298,7 +287,7 @@ def _check(record: ManagedAgent) -> None:
     if (record.session_id is None) != (record.job_id is None):
         raise ValueError("session and job ids are set together")
     if record.session_id is not None and record.job_id is not None:
-        if not SESSION_ID.fullmatch(record.session_id) or not JOB_ID.fullmatch(record.job_id):
+        if not UUID.fullmatch(record.session_id) or not JOB_ID.fullmatch(record.job_id):
             raise ValueError("malformed session or job id")
         if record.session_id[:8] != record.job_id:
             raise ValueError("job id must prefix the session id")
@@ -310,7 +299,7 @@ def _check_codex(record: ManagedAgent, run: CodexProcess) -> None:
         raise ValueError("not a Codex agent's record")
     if any(value is None for value in started) and any(value is not None for value in started):
         raise ValueError("a run's session, pid and folder are set together")
-    if record.session_id is not None and not SESSION_ID.fullmatch(record.session_id):
+    if record.session_id is not None and not UUID.fullmatch(record.session_id):
         raise ValueError("malformed session id")
     if run.pid is not None and (type(run.pid) is not int or run.pid <= 0):
         raise ValueError("malformed pid")

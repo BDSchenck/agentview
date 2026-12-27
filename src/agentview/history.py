@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from agentview.managed import managed_directory
+from agentview.model import utc_stamp
 from agentview.paths import claude_home, sanitize_display
 
 SCHEMA_VERSION = 1
@@ -57,7 +58,7 @@ class Event:
 
     def to_json(self) -> dict[str, Any]:
         fields = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
-        return {**fields, "time": _stamp(self.time), "completed": list(self.completed)}
+        return {**fields, "time": utc_stamp(self.time), "completed": list(self.completed)}
 
 
 def history_file(claude_home: Path) -> Path:
@@ -199,11 +200,6 @@ def parse_since(value: str) -> timedelta:
     return timedelta(**{_UNITS[match[2]]: int(match[1])})
 
 
-def _stamp(when: datetime) -> str:
-    utc = when.astimezone(timezone.utc)
-    return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
-
-
 def _describe(event: Event) -> str:
     """One line for a person, in local time."""
     if event.result == "done":
@@ -252,7 +248,7 @@ def main(argv: list[str]) -> int:
     if args.json:
         payload = {
             "schema_version": SCHEMA_VERSION,
-            "since": _stamp(since) if since else None,
+            "since": utc_stamp(since) if since else None,
             "events": [event.to_json() for event in events],
             "skipped_lines": skipped,
         }

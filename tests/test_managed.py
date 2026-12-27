@@ -103,7 +103,7 @@ def test_resolve_is_exact_and_per_repository(tmp_path: Path) -> None:
 
 
 def test_lock_refuses_a_second_holder_after_its_wait_and_is_released(tmp_path: Path) -> None:
-    store = ManagedStore(tmp_path / "managed", lock_wait=0.2)
+    store = ManagedStore(tmp_path / "managed", lock_wait=0.1)
     with store.lock():
         with pytest.raises(RecordError, match="another agentview"):
             with store.lock():
