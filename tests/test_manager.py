@@ -36,10 +36,11 @@ def test_claude_command_bypasses_permissions_unless_asked() -> None:
         "--dangerously-skip-permissions",
         "--append-system-prompt-file",
         str(brief),
+        "/color red",
     ]
     asked = manager.claude_command("claude", brief, ask_permissions=True)
     assert "--dangerously-skip-permissions" not in asked
-    assert asked[-2:] == ["--append-system-prompt-file", str(brief)]
+    assert asked[-3:] == ["--append-system-prompt-file", str(brief), "/color red"]
 
 
 def test_tmux_preferred_inside_tmux(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -95,7 +96,7 @@ def test_launch_runs_claude_with_brief(
         def __init__(self, command, env=None):
             seen.append(command)
             assert env is not None and manager.ASK_PERMISSIONS_ENV not in env
-            brief = Path(command[-1])
+            brief = Path(command[-2])
             assert brief.read_text(encoding="utf-8").startswith("# agentmanager")
 
         def wait(self):

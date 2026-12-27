@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone, tzinfo
 from pathlib import Path
 
-from agentview.colors import agent_color, repo_color
+from agentview.colors import MANAGER_COLOR, agent_color, repo_color
 from agentview.model import (
     SCHEMA_VERSION,
     Activity,
@@ -170,8 +170,9 @@ class SnapshotBuilder:
             status = session_status(record)
             cwd = effective_cwd(record)
             place = place_of(cwd)
-            color = agent_color(record.session_id)
             name = names[record.session_id]
+            is_manager = record.name == MANAGER_NAME
+            color = MANAGER_COLOR if is_manager else agent_color(record.session_id)
             subs = tuple(
                 replace(sub, worktree_id=(p.worktree_id if (p := place_of(sub.cwd)) else None))
                 for sub, _ in subagents[record.session_id]

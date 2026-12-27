@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from agentview.colors import agent_color
 from agentview.model import snapshot_to_dict
 from agentview.snapshot import SnapshotBuilder
 from conftest import (
@@ -134,7 +135,12 @@ def test_agentmanager_is_pinned_first(world) -> None:
     add_agent(home, 1, repo, name="agentmanager", status="idle")
     add_agent(home, 2, feature, name="asker", status="waiting")
     add_agent(home, 3, feature, name="agentmanager-ish", status="busy")
-    assert [a.name for a in build(home).agents] == ["agentmanager", "asker", "agentmanager-ish"]
+    agents = build(home).agents
+    assert [a.name for a in agents] == ["agentmanager", "asker", "agentmanager-ish"]
+    assert agents[0].color == "red"
+    assert agents[2].color == agent_color(agents[2].id)
+    add_agent(home, 4, repo, name="agentmanager")  # a second one: both names get a suffix
+    assert [a.color for a in build(home).agents[:2]] == ["red", "red"]
 
 
 def test_new_worktrees_appear_when_agents_arrive(world, tmp_path: Path) -> None:

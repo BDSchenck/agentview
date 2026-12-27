@@ -23,6 +23,7 @@ from importlib import resources
 from pathlib import Path
 
 from agentview.cli import parse_interval
+from agentview.colors import MANAGER_COLOR
 from agentview.paths import sanitize_display
 
 EXIT_UNAVAILABLE = 3
@@ -84,11 +85,12 @@ def manager_environment(env: Mapping[str, str], ask_permissions: bool) -> dict[s
 
 
 def claude_command(claude: str, brief: Path, *, ask_permissions: bool = False) -> list[str]:
-    """The foreground agentmanager session."""
+    """The foreground agentmanager session. Its opening prompt is ``/color``, which Claude Code
+    runs locally, without a model request."""
     command = [claude, "-n", SESSION_NAME]
     if not ask_permissions:
         command.append("--dangerously-skip-permissions")
-    return [*command, "--append-system-prompt-file", str(brief)]
+    return [*command, "--append-system-prompt-file", str(brief), f"/color {MANAGER_COLOR}"]
 
 
 def batch_file_unsafe(command: Sequence[str]) -> bool:

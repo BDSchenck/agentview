@@ -1,8 +1,9 @@
 """The whole colour scheme: eight agent colours and six repository colours.
 
-Agents use the eight names Claude Code's ``/color`` command offers. Claude Code does not record
-a session's chosen colour anywhere agentview can read, so each agent gets a stable colour from
-a hash of its session id. It may differ from the colour picked inside Claude Code.
+Agents use the eight names Claude Code's ``/color`` command offers. agentmanager is always
+``MANAGER_COLOR``, which ``agentview manager`` also sets inside Claude Code. Every other agent
+gets a stable colour from a hash of its session id, which may differ from the colour picked
+inside Claude Code.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ AGENT_COLOR_NAMES: tuple[AgentColor, ...] = (
     "pink",
     "cyan",
 )
+
+MANAGER_COLOR: AgentColor = "red"
 
 AGENT_STYLES: dict[AgentColor, str] = {
     "red": "#ef4444",

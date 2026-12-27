@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- agentmanager is always red: in the readout, and in Claude Code, which `agentview manager` now
+  starts with `/color red`.
 - A missing `git` is reported as such when `PATH` holds a folder that cannot be read, as is common
   in WSL.
 - `agentview close` treats an ignored `.venv` folder as regenerable, like `node_modules`, and

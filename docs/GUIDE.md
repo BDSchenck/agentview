@@ -99,8 +99,8 @@ manager`, and any session you open from the readout, are Claude Code doing whate
   defensively and was developed against Claude Code v2.1.
 - It shows sessions on this machine only, not other hosts or WSL distributions.
 - Working phrases and subagent state are inferred from transcripts.
-- Agent colours are stable per session but may not match the colour chosen with `/color`,
-  because Claude Code doesn't record that choice anywhere agentview can read.
+- agentmanager is always red, here and in Claude Code. Other agents' colours are stable per
+  session but may not match a colour chosen with `/color`, which agentview does not read.
 - The shared-worktree warning means two active agents are in one worktree, not that they
   touched the same file.
 - The branch graph is a schematic. The exact ahead/behind numbers are printed beside it.
