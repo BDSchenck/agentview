@@ -45,6 +45,10 @@ class RecordError(Exception):
     """A record could not be read, written or locked; the message is safe to show."""
 
 
+class LockError(RecordError):
+    """The lifecycle lock could not be taken."""
+
+
 @dataclass(frozen=True, slots=True)
 class CodexProcess:
     """A Codex agent's latest ``codex exec`` run. The first three are ``None`` until it started."""
@@ -186,13 +190,13 @@ class ManagedStore:
                 break
             except FileExistsError:
                 if monotonic() >= deadline:
-                    raise RecordError(
+                    raise LockError(
                         f"another agentview spawn, send or close is running (lock: {path}). If none "
                         "is, delete that file and retry."
                     ) from None
                 sleep(LOCK_POLL)
             except OSError as exc:
-                raise RecordError(f"could not create the lifecycle lock {path}") from exc
+                raise LockError(f"could not create the lifecycle lock {path}") from exc
         try:
             os.write(handle, f"{os.getpid()}\n".encode("ascii"))
             os.close(handle)

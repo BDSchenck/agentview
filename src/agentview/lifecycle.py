@@ -23,7 +23,14 @@ from agentview.errors import (
     CommandError,
 )
 from agentview.git_control import GitControl
-from agentview.managed import CodexProcess, ManagedAgent, ManagedStore, RecordError, valid_name
+from agentview.managed import (
+    CodexProcess,
+    LockError,
+    ManagedAgent,
+    ManagedStore,
+    RecordError,
+    valid_name,
+)
 from agentview.paths import codex_home, sanitize_display
 from agentview.sources.codex import CodexReader
 from agentview.sources.sessions import UUID
@@ -46,7 +53,7 @@ def refuse(code: str, message: str, hint: str | None = None) -> LifecycleError:
 
 
 def record_error(exc: RecordError) -> LifecycleError:
-    if "lock" in str(exc):
+    if isinstance(exc, LockError):
         return refuse("lifecycle_locked", str(exc))
     return LifecycleError(EXIT_FAILED, "record_failed", str(exc))
 

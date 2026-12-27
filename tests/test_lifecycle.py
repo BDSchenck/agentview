@@ -957,6 +957,13 @@ def test_lock_refuses_once_its_wait_runs_out(rig: Rig) -> None:
     assert out.exit_code == EXIT_REFUSED and out.error.code == "lifecycle_locked"
 
 
+def test_a_damaged_record_is_not_a_held_lock(rig: Rig) -> None:
+    assert rig.spawn("clock").error is None  # a name with "lock" in it
+    next(rig.store.directory.glob("*.json")).write_text("{")
+    out = rig.close("clock")
+    assert out.exit_code == EXIT_FAILED and out.error.code == "record_failed"
+
+
 def test_commands_started_together_queue_for_the_lock(rig: Rig) -> None:
     """Parallel tool calls (four spawns at once) take turns instead of failing."""
     import threading
