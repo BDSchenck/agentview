@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from agentview.git_control import GitControl, GitError
 from agentview.paths import normalize_path
 from agentview.sources.git import (
     GitReader,
@@ -145,6 +146,23 @@ def test_non_git_directory(tmp_path: Path, git_env: None) -> None:
     plain.mkdir()
     _, repos, notices = collect(cwds=[plain])
     assert repos == () and notices == ()
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_missing_git_is_reported_whatever_the_path_search_raised(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: type[OSError]
+) -> None:
+    # An unreadable folder on PATH (common in WSL) turns "not found" into PermissionError.
+    def run(*args: object, **kwargs: object) -> None:
+        raise error("git")
+
+    monkeypatch.setattr("agentview.sources.git.subprocess.run", run)
+    repos, notices = GitReader().collect([tmp_path], [], refresh_all=True)
+    assert repos == ()
+    assert notices == ("git was not found; worktrees are unavailable",)
+    with pytest.raises(GitError) as caught:
+        GitControl(runner=run).repository(tmp_path)
+    assert caught.value.code == "git_unavailable"
 
 
 def test_missing_git_executable(tmp_path: Path) -> None:

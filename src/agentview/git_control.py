@@ -80,7 +80,7 @@ class GitControl:
                 timeout=timeout,
                 check=False,
             )
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, PermissionError) as exc:  # EACCES: unreadable PATH folder
             raise GitError(3, "git_unavailable", "the 'git' command was not found") from exc
         except subprocess.TimeoutExpired as exc:
             raise GitError(1, "git_query_failed", f"`git {args[0]}` timed out") from exc

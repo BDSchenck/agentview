@@ -265,7 +265,7 @@ class GitReader:
                 stdin=subprocess.DEVNULL,
                 check=False,
             )
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):  # EACCES: an unreadable PATH folder (WSL)
             self.missing = True
             return None
         except (OSError, subprocess.SubprocessError):

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A missing `git` is reported as such when `PATH` holds a folder that cannot be read, as is common
+  in WSL.
+
 ## 0.1.0 (2026-11-29)
 
 - Live readout of Claude Code agents: status, `needs you`, latest prompt, running subagents.
