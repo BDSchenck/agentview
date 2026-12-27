@@ -70,6 +70,10 @@
 - `pid` is `null` for an agent whose process has ended, and `status_since` is `null` for one that needs
   you when the time it began to wait is not known. `activity[].target` leaves out a leading `cd PATH &&`.
 
+### Platforms
+
+- Only Linux is tested from now on. macOS and Windows should keep working, but nothing checks that.
+
 ### Fixed
 
 - `agentview close` no longer fails when an agent's process ends just before it is stopped.

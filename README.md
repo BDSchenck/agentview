@@ -8,7 +8,7 @@
 **A live terminal readout for Claude Code agents and Git worktrees, and a manager that starts
 agents in worktrees of their own, has their work reviewed and merged, and closes them.**
 
-**Runs on Windows, macOS and Linux.**
+**Made for Linux.** It should also run on macOS and Windows, but only Linux is tested.
 
 <img src="docs/demo.svg" alt="Left: agentmanager's Claude Code session. Right: the agentview readout. agentmanager spawns four agents into new Git worktrees; they edit, test and commit; then it merges their work and closes them, leaving it alone again" width="100%">
 
@@ -113,7 +113,7 @@ its worktree, and that everything is committed and merged. It never forces anyth
   only for work that you `land` ([privacy](docs/GUIDE.md#privacy)).
 - **Defensive.** Malformed or hostile session files are skipped, and escape sequences are stripped
   from everything displayed ([what it trusts](SECURITY.md)).
-- **Tested.** Over 800 tests on Windows, macOS and Linux, with real Git repositories and real
+- **Tested.** Over 900 tests on Linux, with real Git repositories and real
   pseudo-terminals, and strict typing throughout. The demo is no mock-up: it feeds the normal readers.
 
 ## More
