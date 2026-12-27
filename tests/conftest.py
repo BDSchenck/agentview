@@ -282,6 +282,14 @@ def _no_real_claude_list(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_gh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test may ask GitHub anything."""
+    from agentview.sources import github
+
+    monkeypatch.setattr(github, "find_gh", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def history_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Tests must never write to the user's own history."""
     from agentview import history

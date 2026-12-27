@@ -26,6 +26,7 @@ from typing import Any, get_args
 
 from agentview.model import MANAGER_NAME, Provider, Weight
 from agentview.paths import is_file, normalize_path
+from agentview.sources.github import Change
 from agentview.sources.sessions import JOB_ID, UUID
 
 SCHEMA_VERSION = 1
@@ -296,22 +297,45 @@ def _landing(data: Any) -> Landing:
     return Landing(_text(data["builder"]), weight)
 
 
-def codex_names(store: ManagedStore) -> Mapping[str, str]:
-    """The names given to Codex agents, by session id, for the readout. Unlike the commands that
-    act on records, it passes over those it cannot read."""
-    names = {}
+def _readable(store: ManagedStore) -> list[ManagedAgent]:
+    """For the readout: unlike the commands that act on records, it passes over those it cannot
+    read."""
+    records = []
     try:
         files = sorted(store.directory.glob("*.json"))
     except OSError:
-        return {}
+        return []
     for path in files:
         try:
-            record = store.read(path)
+            records.append(store.read(path))
         except RecordError:
             continue
-        if record.codex is not None and record.session_id is not None:
-            names[record.session_id] = record.name
-    return names
+    return records
+
+
+def codex_names(store: ManagedStore) -> Mapping[str, str]:
+    """The names given to Codex agents, by session id."""
+    return {
+        record.session_id: record.name
+        for record in _readable(store)
+        if record.codex is not None and record.session_id is not None
+    }
+
+
+def changes_landing(store: ManagedStore) -> list[Change]:
+    """The changes that have a land agent, until it or their builder is closed."""
+    records = _readable(store)
+    changes = []
+    for landing, common_dir in ((r.landing, r.common_dir) for r in records if r.landing):
+        for builder in records:
+            if (
+                builder.name == landing.builder
+                and normalize_path(builder.common_dir) == normalize_path(common_dir)
+                and builder.session_id is not None
+            ):
+                where = builder.repo, builder.branch, builder.base
+                changes.append(Change(builder.session_id, *where, landing.weight))
+    return changes
 
 
 def _check(record: ManagedAgent) -> None:

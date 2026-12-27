@@ -25,7 +25,7 @@ from rich.text import Text
 from agentview import __version__
 from agentview.codex import open_command
 from agentview.errors import EXIT_INVALID, EXIT_OK
-from agentview.managed import ManagedStore, codex_names, managed_directory
+from agentview.managed import ManagedStore, changes_landing, codex_names, managed_directory
 from agentview.model import MANAGER_NAME, Agent, Snapshot, snapshot_to_dict
 from agentview.paths import (
     batch_file_unsafe,
@@ -38,6 +38,7 @@ from agentview.paths import (
 from agentview.render import render_layout, render_snapshot
 from agentview.snapshot import SnapshotBuilder
 from agentview.sources.codex import CodexReader
+from agentview.sources.github import PullRequestReader
 from agentview.sources.jobs import JobReader
 
 if TYPE_CHECKING:
@@ -565,6 +566,7 @@ def main(argv: list[str] | None = None) -> int:
         jobs=JobReader(),
         codex=CodexReader(codex_home()),
         codex_names=lambda: codex_names(store),
+        pulls=PullRequestReader(lambda: changes_landing(store)),
     )
 
     def collect(refresh_all: bool) -> Snapshot:
