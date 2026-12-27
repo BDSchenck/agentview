@@ -10,13 +10,32 @@ import dataclasses
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 SCHEMA_VERSION = 1
 
 AgentColor = Literal["red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan"]
 Liveness = Literal["alive", "dead", "unknown"]
 AgentStatus = Literal["busy", "idle", "waiting", "unknown", "dead"]
+# Claude Code's own state for a background job. "done" only says that its last turn ended.
+JobState = Literal["working", "blocked", "done", "failed", "stopped"]
+# Where a background agent stands: its job state read together with its worktree's Git facts.
+Outcome = Literal[
+    "working",
+    "needs_you",
+    "failed",
+    "stopped",
+    "ready_to_review",
+    "uncommitted_work",
+    "no_changes",
+    "merged",
+    "nothing_to_merge",
+    "finished",
+]
+Attention = Literal[
+    "needs_you", "failed", "ready_to_review", "working", "rest"
+]  # most urgent first
+ATTENTION_ORDER: dict[str, int] = {name: i for i, name in enumerate(get_args(Attention))}
 ActivityKind = Literal["file", "command", "pattern", "url", "query", "text"]
 
 
@@ -71,6 +90,7 @@ class TranscriptSummary:
     tools: tuple[ToolCall, ...]
     tail_limited: bool
     context_tokens: int | None = None  # input + cache tokens of the latest API call
+    closing_text: str | None = None  # first useful line of a reply nothing has followed yet
 
 
 # --------------------------------------------------------------------------- snapshot models
@@ -97,7 +117,7 @@ class Agent:
     """A Claude Code session, joined with its transcript and its worktree."""
 
     id: str
-    pid: int
+    pid: int | None  # None for a background agent whose process has ended
     name: str
     color: AgentColor
     kind: str
@@ -115,7 +135,13 @@ class Agent:
     started_at: datetime | None
     subagents: tuple[Subagent, ...]
     context_tokens: int | None = None  # how full its context window is, from the latest call
-    job_id: str | None = None  # a background job's id, as its registry entry gives it
+    job_id: str | None = None  # a background job's id, as Claude Code gives it
+    # Background agents only; None means unknown.
+    job_state: JobState | None = None
+    outcome: Outcome | None = None
+    outcome_text: str | None = None
+    task: str | None = None  # its first human prompt
+    result: str | None = None  # first useful line of its closing message, in its own words
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +189,12 @@ class Worktree:
     agent_ids: tuple[str, ...]
     shared: bool
     stale: bool
+    # Linked worktrees only. Trunk here is any of: the compared trunk, its local branch, and the
+    # main checkout's branch (where work is merged, possibly ahead of the remote).
+    unmerged: int | None = None  # commits that no trunk has
+    # True: commits made in this worktree are all in a trunk. False: some are not, or none were
+    # made here. None: it cannot be told.
+    merged: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +232,19 @@ class Snapshot:
     repos: tuple[Repo, ...]
     today: Today
     notices: tuple[str, ...]
+
+
+def attention(agent: Agent) -> Attention:
+    """How urgently an agent wants the user, for the order of AGENTS and the header's counts."""
+    if agent.status == "waiting" or agent.outcome == "needs_you":
+        return "needs_you"
+    if agent.outcome == "failed":
+        return "failed"
+    if agent.outcome == "ready_to_review":
+        return "ready_to_review"
+    if agent.status == "busy" or agent.outcome == "working":
+        return "working"
+    return "rest"
 
 
 # --------------------------------------------------------------------------- serialisation

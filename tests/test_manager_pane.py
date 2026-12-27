@@ -204,7 +204,7 @@ def test_status_line_stays_dark_when_nominal() -> None:
 def test_too_narrow_shows_the_readout_alone(frames) -> None:
     snapshot, conversation, *_ = frames[6.5]
     out = text(render_with_manager(snapshot, conversation, width=70, height=42), width=70)
-    assert out.startswith("agentview")
+    assert out.startswith("1 needs you, 4 working  ·  agentview")
 
 
 def test_pane_shows_the_newest_lines_and_strips_escapes() -> None:

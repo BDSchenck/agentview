@@ -11,6 +11,7 @@ or a file name can put an escape sequence on the terminal.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ from rich.console import Group, RenderableType
 from rich.text import Text
 
 from agentview.colors import AGENT_STYLES
-from agentview.model import Agent, Repo, Snapshot, Worktree
+from agentview.model import ATTENTION_ORDER, Agent, Outcome, Repo, Snapshot, Worktree, attention
 from agentview.paths import sanitize_display as _safe
 
 WIDE = 100
@@ -36,6 +37,19 @@ SELECTED = "on #2f3550"  # the highlighted agent row
 WATCH_HINT = "↑↓ select · Enter open · q quit"
 ADDED = "green"
 DELETED = "red"
+# Shorter words for a status column too narrow for an agent's ``outcome_text``.
+SHORT_OUTCOME: dict[Outcome, str] = {
+    "uncommitted_work": "uncommitted work",
+    "no_changes": "no changes",
+    "merged": "merged, closable",
+    "nothing_to_merge": "nothing to merge",
+}
+OUTCOME_STYLES: dict[Outcome, str] = {
+    "needs_you": WARN,
+    "failed": "bold red",
+    "ready_to_review": "bold green",
+    "uncommitted_work": "yellow",
+}
 
 
 @dataclass(frozen=True)
@@ -199,21 +213,41 @@ class _Renderer:
 
     def header(self) -> Text:
         snap = self.snap
-        live = sum(1 for a in snap.agents if a.status != "dead")
-        left = Text.assemble(
-            ("agentview", "bold"),
-            (f"  ·  {live} agent{'s' if live != 1 else ''}", DIM),
-            (f"  ·  {len(snap.repos)} repo{'s' if len(snap.repos) != 1 else ''}", DIM),
-        )
+        # Ended sessions (--all) are not counted; finished agents still in Claude Code's list are.
+        count = sum(1 for a in snap.agents if a.status != "dead" or a.job_state)
+        wants = self.wants()
+        parts = [wants] if wants else []
+        parts += [
+            Text("agentview", style="bold"),
+            Text(f"{count} agent{'s' if count != 1 else ''}", style=DIM),
+            Text(f"{len(snap.repos)} repo{'s' if len(snap.repos) != 1 else ''}", style=DIM),
+        ]
         tz = timezone.utc if snap.demo else None
         right = Text(snap.generated_at.astimezone(tz).strftime("%H:%M:%S"), style=DIM)
         if snap.demo:
             right.append("  ·  ", style=DIM)
             right.append("DEMO", style=WARN)
+        separator = Text("  ·  ", style=DIM)
+        left = separator.join(parts)
+        while len(parts) > 1 and left.cell_len + right.cell_len + 2 > self.width:
+            parts.pop()  # the counts come first and go last
+            left = separator.join(parts)
         gap = self.width - left.cell_len - right.cell_len
         if gap < 2:
             return _clip(left, self.width)
         return Text.assemble(left, " " * gap, right)
+
+    def wants(self) -> Text:
+        """``2 need you, 1 failed, 1 ready to review, 3 working``, without the zeros."""
+        counts = Counter(attention(a) for a in self.snap.agents)
+        need = counts["needs_you"]
+        shown = [
+            (need, "needs you" if need == 1 else "need you", WARN),
+            (counts["failed"], "failed", OUTCOME_STYLES["failed"]),
+            (counts["ready_to_review"], "ready to review", OUTCOME_STYLES["ready_to_review"]),
+            (counts["working"], "working", ""),
+        ]
+        return Text(", ").join(Text(f"{n} {word}", style=style) for n, word, style in shown if n)
 
     def notice(self) -> Text | None:
         if not self.snap.notices:
@@ -269,6 +303,14 @@ class _Renderer:
 
     def _status(self, agent: Agent) -> Text:
         text = _safe(agent.status_text)
+        if agent.outcome and agent.outcome_text and agent.status not in ("busy", "waiting"):
+            words = "between steps" if agent.outcome == "working" else _safe(agent.outcome_text)
+            if len(words) > self.layout.status:
+                words = SHORT_OUTCOME.get(agent.outcome, words)
+            age = f" {format_age(agent.status_since, self.now)}" if agent.status_since else ""
+            if len(words + age) <= self.layout.status:
+                words += age
+            return Text(words, style=OUTCOME_STYLES.get(agent.outcome, DIM))
         if agent.status == "waiting":
             return Text(text, style=WARN)
         if agent.status == "idle":
@@ -277,13 +319,34 @@ class _Renderer:
             return Text(text, style=DIM)
         return Text(text)
 
-    def agent_groups(self, compact: bool = False) -> list[list[Text]]:
+    def _details_of(self, agent: Agent, brief: bool) -> list[Text]:
+        """What an agent was asked, what it is asking and what it reported, a line each;
+        ``brief`` keeps only the most useful line."""
+        lines: list[Text] = []
+        wants = attention(agent) == "needs_you"
+        question = agent.waiting_for or (agent.result if wants else None)
+        if wants and question:
+            lines.append(Text("  ? " + _safe(question), style="yellow"))
+        elif agent.result:  # its own words, not a verdict on them
+            lines.append(Text("  reported: " + _safe(agent.result)))
+        latest = agent.latest_prompt
+        if agent.task:
+            asked = [Text("  › " + _safe(agent.task), style=DIM)]
+            if latest and not _same_prompt(latest, agent.task):
+                asked.append(Text("  › latest: " + _safe(latest), style=DIM))
+        else:
+            asked = [Text("  › " + _safe(latest), style=DIM)] if latest else []
+        if brief:
+            return lines or asked[-1:]
+        return [*lines, *asked] if wants else [*asked, *lines]
+
+    def agent_groups(self, compact: bool = False, brief: bool = False) -> list[list[Text]]:
         lay = self.layout
         groups: list[list[Text]] = []
         for agent in self.snap.agents:
             color = AGENT_STYLES[agent.color]
             first = Text.assemble(
-                ("● ", color),
+                ("○ " if agent.status == "dead" else "● ", color),  # hollow: not running
                 _cell(_safe(agent.name), lay.name, f"bold {color}"),
                 "  ",
                 _cell(self._status(agent), lay.status),
@@ -301,12 +364,7 @@ class _Renderer:
             self.agent_lines[id(first)] = (first, agent.id)
             group = [first]
             if not compact:
-                if agent.status == "waiting" and agent.waiting_for:
-                    waiting = Text("  ? " + _safe(agent.waiting_for), style="yellow")
-                    group.append(_clip(waiting, self.width))
-                if agent.latest_prompt:
-                    prompt = Text("  › " + _safe(agent.latest_prompt), style=DIM)
-                    group.append(_clip(prompt, self.width))
+                group += [_clip(line, self.width) for line in self._details_of(agent, brief)]
                 for sub in agent.subagents:
                     indent = "  " * min(max(sub.spawn_depth, 1), 3)
                     line = Text.assemble(
@@ -476,7 +534,8 @@ class _Renderer:
             if available < 3:  # AGENTS, ACTIVITY and WORKTREES need a line each
                 return self._too_small()
             act_rows = min(act_total, self.layout.act_rows, max(1, available // 5))
-            more_calls = act_total > act_rows and available - act_rows - 1 >= 2
+            act_rows = self._activity_rows(act_rows, available, agent_groups, tree_groups)
+            more_calls = act_total > act_rows > 1 and available - act_rows - 1 >= 2
             available -= max(act_rows, 1) + (1 if more_calls else 0)
             agent_lines, tree_lines = self._fit(agent_groups, tree_groups, available)
         else:
@@ -486,6 +545,9 @@ class _Renderer:
         if not self.snap.agents:
             agent_lines = [Text("no agents running — try agentview --demo", style=DIM)]
         activity = self.activity_lines(act_rows) or [Text("no recent tool calls", style=DIM)]
+        activity_title = "ACTIVITY"
+        if self.height is not None and act_total > act_rows and not more_calls:
+            activity_title += f" · {act_total - act_rows} more calls"  # no line to spare for it
         if more_calls:
             activity.append(Text(f"… {act_total - act_rows} more calls", style=DIM))
         if not self.snap.repos:
@@ -494,7 +556,7 @@ class _Renderer:
         lines: list[Text] = [*header]
         for title, body in (
             ("AGENTS", agent_lines),
-            ("ACTIVITY", activity),
+            (activity_title, activity),
             ("WORKTREES", tree_lines),
         ):
             if roomy and lines:
@@ -512,23 +574,55 @@ class _Renderer:
         }
         return Group(*lines, *footer)
 
+    def _activity_rows(
+        self, rows: int, available: int, agents: list[list[Text]], trees: list[list[Text]]
+    ) -> int:
+        """ACTIVITY's share: ``rows``, but when height is tight it gives way before agents lose
+        the line saying what they need or did, and always has fewer lines than AGENTS."""
+        if _size(agents) + _size(trees) + rows + 1 <= available:
+            return rows
+        brief = _size(self.agent_groups(brief=True))
+        spare = available - brief - _size(self.worktree_groups(compact=True))
+        return max(min(rows, spare - 1, brief - 2), min(rows, 1))  # - 1: "… more calls"
+
+    def _most_urgent_in_brief(self, brief: list[list[Text]], budget: int) -> list[list[Text]]:
+        """One line per agent, with the brief details of the most urgent ones in the lines that
+        WORKTREES does not need."""
+        groups = self.agent_groups(compact=True)
+        spare = budget - _size(groups)
+        urgency = [ATTENTION_ORDER[attention(a)] for a in self.snap.agents]
+        for index in sorted(range(len(groups)), key=lambda i: urgency[i]):
+            more = len(brief[index]) - len(groups[index])
+            if more <= spare:
+                groups[index] = brief[index]
+                spare -= more
+        return groups
+
     def _fit(
         self, agents: list[list[Text]], trees: list[list[Text]], available: int
     ) -> tuple[list[Text], list[Text]]:
         """Share ``available`` (at least 2) lines between AGENTS and WORKTREES."""
 
-        def size(groups: list[list[Text]]) -> int:
-            return max(sum(len(g) for g in groups), 1)  # an empty section still shows one line
-
-        if size(agents) + size(trees) > available:
+        if _size(agents) + _size(trees) > available:
             trees = self.worktree_groups(compact=True)
-        if size(agents) + size(trees) > available:
-            agents = self.agent_groups(compact=True)
-        agent_budget = max(available - size(trees), available * 55 // 100)
+        if _size(agents) + _size(trees) > available:
+            agents = self.agent_groups(brief=True)
+        agent_budget = max(available - _size(trees), available * 55 // 100)
         agent_budget = min(max(agent_budget, 1), available - 1)
+        if _size(agents) > agent_budget:
+            agents = self._most_urgent_in_brief(agents, available - _size(trees))
         agent_lines = _take(agents, agent_budget, "agents")
         tree_lines = _take(trees, available - max(len(agent_lines), 1), "repos")
         return agent_lines, tree_lines
+
+
+def _size(groups: list[list[Text]]) -> int:
+    return max(sum(len(g) for g in groups), 1)  # an empty section still shows one line
+
+
+def _same_prompt(latest: str, task: str) -> bool:
+    """Is the latest prompt still the task? Either may have been cut short with an ellipsis."""
+    return latest == task or (latest.endswith("…") and task.startswith(latest[:-1].rstrip()))
 
 
 def _take(groups: list[list[Text]], budget: int, noun: str) -> list[Text]:

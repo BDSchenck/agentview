@@ -230,3 +230,59 @@ def test_running_subagents(claude_home: Path) -> None:
         ("Audit the endpoint", "searching the code")
     ]
     assert len(reader.subagent_files(parent, SID)) == 3
+
+
+def _reply(*texts: str) -> dict:
+    record = tool_use("Read", {})
+    record["message"]["content"] = [{"type": "text", "text": text} for text in texts]
+    return record
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ("Added the endpoint.\nMore.", "Added the endpoint."),
+        ("## Report\n\n---\n**What changed**\n- Added **health** checks", "Added health checks"),
+        ("Done.\n\nSummary:\n```\nnoise\n```\n1. Fixed the parser", "Fixed the parser"),
+        ("Done.", "Done."),
+        ("\n \n", None),
+        ("\x1b[31mred\x1b[0m result", "red result"),
+    ],
+)
+def test_closing_line(text: str, line: str | None) -> None:
+    from agentview.sources.transcripts import closing_line
+
+    assert closing_line(text) == line
+
+
+def test_closing_text_is_a_reply_nothing_followed(claude_home: Path) -> None:
+    done = [user_prompt("Go"), tool_use("Read", {}), _reply("It works.")]
+    assert summarize(claude_home, done).closing_text == "It works."
+    assert summarize(claude_home, [*done, tool_use("Read", {})]).closing_text is None
+    assert summarize(claude_home, [*done, user_prompt("And now?")]).closing_text is None
+    note = user_prompt("<task-notification>x</task-notification>")
+    assert summarize(claude_home, [*done, note]).closing_text == "It works."
+
+
+def test_first_prompt_is_read_once_from_the_head(
+    claude_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentview.sources import transcripts
+
+    path = transcript_path(claude_home, "/work", SID)
+    reader = TranscriptReader(claude_home)
+    assert reader.first_prompt(None) is None and reader.first_prompt(path) is None
+    write_jsonl(path, [user_prompt("<system-reminder>x"), {"type": "user", "message": 3}])
+    assert reader.first_prompt(path) is None
+    write_jsonl(path, [user_prompt("The task"), user_prompt("Later")], mode="a")
+    assert reader.first_prompt(path) == "The task"
+    opened: list[Path] = []
+    original = transcripts.open_regular
+    monkeypatch.setattr(transcripts, "open_regular", lambda p: opened.append(p) or original(p))
+    write_jsonl(path, [user_prompt("Even later")], mode="a")
+    assert reader.first_prompt(path) == "The task" and opened == []
+    monkeypatch.setattr(transcripts, "TASK_WINDOW", 100)
+    fresh = TranscriptReader(claude_home)
+    assert fresh.first_prompt(path) is None and len(opened) == 1  # beyond the bound
+    write_jsonl(path, [user_prompt("x")], mode="a")
+    assert fresh.first_prompt(path) is None and len(opened) == 1  # nor looked for again

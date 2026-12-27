@@ -23,8 +23,10 @@ from agentview.paths import is_dir, is_file, project_slug, sanitize_display
 
 TAIL_WINDOWS = (256 * 1024, 1024 * 1024, 4 * 1024 * 1024)
 MAX_LINE_BYTES = 1024 * 1024
+TASK_WINDOW = 512 * 1024  # how far into a transcript its first prompt is looked for
 MAX_TOOLS = 50
 MAX_PROMPT_CHARS = 500
+MAX_RESULT_CHARS = 300
 MAX_TARGET_CHARS = 240
 MAX_META_BYTES = 64 * 1024
 SUBAGENT_RECENT = timedelta(seconds=120)
@@ -203,6 +205,33 @@ def _prompt_text(record: Mapping[str, Any]) -> str | None:
     return cleaned or None
 
 
+_HEADING = re.compile(r"#{1,6}\s|\*\*[^*]+\*\*:?$|[^.!?]{1,40}:$")
+_FILLER = re.compile(r"(?:all )?done[.!]*$|summary$", re.IGNORECASE)
+_RULE_LINE = re.compile(r"[-*_=|:\s]+$")
+
+
+def closing_line(text: str) -> str | None:
+    """The first line of a message that says something: not a heading, a rule, a code block or "Done.",
+    unless there is nothing else."""
+    heading: str | None = None
+    fenced = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced or not line or _RULE_LINE.match(line):
+            continue
+        shown = re.sub(r"^(?:#{1,6}|[-*+>]|\d+[.)])\s+", "", line).replace("**", "")
+        shown = sanitize_display(shown, limit=MAX_RESULT_CHARS)
+        if not shown:
+            continue
+        if not _HEADING.match(line) and not _FILLER.match(shown):
+            return shown
+        heading = heading or shown
+    return heading
+
+
 def _is_tool_result(record: Mapping[str, Any]) -> bool:
     message = record.get("message")
     content = message.get("content") if isinstance(message, dict) else None
@@ -236,6 +265,7 @@ def summarize_records(
     doing: str | None = None
     tools: dict[str, ToolCall] = {}
     context: int | None = None
+    closing: str | None = None
     skip_sidechains = not is_subagent_transcript(path)
 
     for offset, record in records:
@@ -279,17 +309,19 @@ def summarize_records(
                     tools.pop(call_id, None)
                     tools[call_id] = ToolCall(call_id, at, name, target, target_kind, cwd)
                     doing = doing_phrase(name, tool_input)
+                    closing = None
                 elif block_type == "thinking":
                     doing = "thinking"
                 elif block_type == "text" and str(block.get("text", "")).strip():
                     doing = "writing a reply"
+                    closing = closing_line(str(block["text"]))
         elif kind == "user":
             if _is_tool_result(record):
                 doing = "thinking"
                 continue
             text = _prompt_text(record)
             if text is not None:
-                prompt, prompt_at, doing = text, at, "thinking"
+                prompt, prompt_at, doing, closing = text, at, "thinking", None
 
     recent = tuple(list(tools.values())[-MAX_TOOLS:])
     return TranscriptSummary(
@@ -303,6 +335,7 @@ def summarize_records(
         tools=recent,
         tail_limited=False,
         context_tokens=context,
+        closing_text=closing,
     )
 
 
@@ -379,6 +412,8 @@ class TranscriptReader:
         self.projects = claude_home / "projects"
         self._monotonic = monotonic
         self._summaries: dict[Path, _CacheEntry] = {}
+        # path -> (file identity, bytes looked at, the first prompt if it was among them)
+        self._tasks: dict[Path, tuple[tuple[int, int], int, str | None]] = {}
         self._located: dict[str, tuple[float, Path | None]] = {}
 
     def locate(self, session: SessionRecord) -> Path | None:
@@ -434,6 +469,41 @@ class TranscriptReader:
             summary = _with_tail_limited(summary)
         self._summaries[path] = _CacheEntry(key, summary)
         return summary
+
+    def first_prompt(self, path: Path | None) -> str | None:
+        """The session's first human prompt, from a bounded read of the start of its transcript.
+
+        Kept once found; until then the file is read again only while it is still growing
+        within the window."""
+        if path is None:
+            return None
+        try:
+            info = path.stat()
+            identity = (info.st_dev, info.st_ino)
+            cached = self._tasks.get(path)
+            if cached is not None and cached[0] == identity and info.st_size >= cached[1]:
+                if cached[2] is not None or min(info.st_size, TASK_WINDOW) == cached[1]:
+                    return cached[2]
+            with open_regular(path) as fh:
+                data = fh.read(TASK_WINDOW)
+        except OSError:
+            return None
+        found: str | None = None
+        for line in _complete_lines(data):
+            if b'"user"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict) or record.get("type") != "user":
+                continue
+            if record.get("isSidechain") is not True:
+                found = _prompt_text(record)
+                if found is not None:
+                    break
+        self._tasks[path] = (identity, len(data), found)
+        return found
 
     def subagent_files(self, parent_path: Path, session_id: str) -> list[Path]:
         """All subagent transcripts of a session (running or finished)."""

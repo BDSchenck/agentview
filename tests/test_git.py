@@ -197,7 +197,7 @@ def test_watch_mode_refreshes_a_bounded_number(repo: Path, tmp_path: Path) -> No
     reader = GitReader(monotonic=lambda: clock[0], max_refresh=2)
     calls = []
     original = reader._measure
-    reader._measure = lambda entry, trunk: calls.append(entry) or original(entry, trunk)
+    reader._measure = lambda entry, *refs: calls.append(entry) or original(entry, *refs)
     reader.collect([repo], [], refresh_all=False)
     assert len(calls) == 2
     reader.collect([repo], [], refresh_all=False)

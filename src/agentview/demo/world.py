@@ -301,6 +301,7 @@ class DemoWorld:
         """A builder that reads this world exactly as agentview reads a live machine."""
         from agentview.snapshot import SnapshotBuilder
         from agentview.sources.git import GitReader
+        from agentview.sources.jobs import JobReader
 
         return SnapshotBuilder(
             claude_home=self.claude_home,
@@ -308,6 +309,7 @@ class DemoWorld:
             include_all=include_all,
             local_tz=timezone.utc,
             git=GitReader(extra_env=self.reader_env),
+            jobs=JobReader(self.jobs_json, ttl=0.0),  # never the real claude
         )
 
     @property
@@ -420,6 +422,25 @@ class DemoWorld:
         self.transcript(key).parent.mkdir(parents=True, exist_ok=True)
         self.transcript(key).touch()
         self.status(key, status)
+
+    def jobs_json(self) -> bytes:
+        """What ``claude agents --json --all`` would print for this world's background agents."""
+        states = {"busy": "working", "waiting": "blocked"}
+        rows = []
+        for agent in AGENTS:
+            try:
+                entry = json.loads(self.registry_file(agent.key).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if agent.kind != "bg":
+                continue
+            row = {k: entry[k] for k in ("pid", "sessionId", "cwd", "startedAt", "name", "status")}
+            row |= {"kind": "background", "id": entry["jobId"]}
+            row["state"] = states.get(entry["status"], "done")
+            if "waitingFor" in entry:
+                row["waitingFor"] = entry["waitingFor"]
+            rows.append(row)
+        return json.dumps(rows).encode("utf-8")
 
     def close_session(self, key: str) -> None:
         """What ``claude stop`` leaves: no registry entry. The transcript stays, as Claude's does."""

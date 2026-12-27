@@ -164,3 +164,11 @@ def init_repo(path: Path) -> Path:
     git(path, "init", "-q", "-b", "main")
     commit_file(path, "README.md", "hello\n", "initial")
     return path
+
+
+@pytest.fixture(autouse=True)
+def _no_real_claude_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The readout must never ask the real ``claude`` for its agents during a test."""
+    from agentview.sources import jobs
+
+    monkeypatch.setattr(jobs, "find_claude", lambda: None)
