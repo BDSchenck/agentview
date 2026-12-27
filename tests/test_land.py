@@ -285,6 +285,9 @@ def test_the_command_reports_and_remembers_a_landing(
 
 # --------------------------------------------------------------------------- the whole order
 
+# Looked up here, because the command-line rig answers for every program that it is installed.
+GITLEAKS = shutil.which("gitleaks")
+
 
 class Stop(Exception):
     """Where GITMANAGER.md says: stop and report it."""
@@ -496,7 +499,7 @@ def test_what_would_be_pushed_is_read_with_its_history(order: Order, hidden_in: 
     order.look()
     assert token not in order.run("git diff origin/BASE COMMIT")
     assert token in order.run("git log -p --cc origin/BASE..COMMIT")
-    if hidden_in == "commit" and shutil.which("gitleaks"):
+    if hidden_in == "commit" and GITLEAKS:
         found = subprocess.run(
             ["gitleaks", "git", "--redact", "--log-opts=origin/main..HEAD"],
             cwd=order.own, capture_output=True,
