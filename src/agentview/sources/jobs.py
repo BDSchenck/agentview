@@ -20,12 +20,11 @@ import time
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any, get_args
 
 from agentview.claude import claude_environment
 from agentview.model import JobState
-from agentview.paths import batch_file_unsafe
+from agentview.paths import absolute_path, batch_file_unsafe
 from agentview.sources.sessions import JOB_ID, MAX_PID, SESSION_ID, ms_to_datetime, optional_str
 
 JOBS_TTL = 4.0
@@ -125,7 +124,7 @@ def _parse_row(row: Any) -> BackgroundJob | None:
         return None
     if not session_id.startswith(job_id):
         return None
-    if not isinstance(cwd, str) or "\0" in cwd or not Path(cwd).is_absolute():
+    if not isinstance(cwd, str) or absolute_path(cwd) is None:
         return None
     pid = row.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid <= MAX_PID:

@@ -84,14 +84,14 @@ class TranscriptSummary:
     """What the bounded tail of one transcript says about its session right now."""
 
     path: Path | None
-    latest_cwd: Path | None
-    latest_at: datetime | None
-    title: str | None
-    latest_prompt: str | None
-    latest_prompt_at: datetime | None
-    doing: str | None
-    tools: tuple[ToolCall, ...]
-    tail_limited: bool
+    latest_cwd: Path | None = None
+    latest_at: datetime | None = None
+    title: str | None = None
+    latest_prompt: str | None = None
+    latest_prompt_at: datetime | None = None
+    doing: str | None = None
+    tools: tuple[ToolCall, ...] = ()
+    tail_limited: bool = False  # the latest prompt or activity may lie before the part read
     context_tokens: int | None = None  # input + cache tokens of the latest API call
     closing_text: str | None = None  # first useful line of a reply nothing has followed yet
 

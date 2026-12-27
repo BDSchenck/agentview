@@ -472,8 +472,8 @@ prompt are never read as markup. `--json` output is escaped by the JSON encoder.
 
 ## Adding a tool phrase
 
-Add the tool's name to `_TOOL_PHRASES` in `sources/transcripts.py`. If its target isn't a
-`file_path`, `pattern`, `url`, `query` or `description`, add a branch to `activity_target`.
+Add the tool's name to `_TOOL_PHRASES` in `sources/transcripts.py`. If one of its inputs
+says what it acts on, add that to `_TARGETS`.
 Then add a case to `tests/test_transcripts.py`.
 
 ## Opening an agent from the readout

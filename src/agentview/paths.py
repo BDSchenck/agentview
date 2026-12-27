@@ -113,6 +113,14 @@ def exists(path: Path) -> bool:
         return False
 
 
+def absolute_path(value: object) -> Path | None:
+    """A folder named in another program's data, or ``None``. A relative one would say where
+    agentview is, not where that program is."""
+    if not isinstance(value, str) or "\0" in value or not Path(value).is_absolute():
+        return None
+    return Path(value)
+
+
 def project_slug(cwd: str) -> str:
     """The folder name Claude Code uses under ``projects/`` for a working directory."""
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from agentview.errors import EXIT_FAILED, EXIT_UNAVAILABLE, CommandError
-from agentview.paths import batch_file_unsafe, normalize_path, sanitize_display
+from agentview.paths import absolute_path, batch_file_unsafe, normalize_path, sanitize_display
 from agentview.sources.sessions import JOB_ID, UUID
 
 MAX_TASK_BYTES = 8 * 1024
@@ -129,7 +129,6 @@ def parse_inventory(data: bytes) -> tuple[NativeAgent, ...]:
             continue  # interactive sessions are read from the registry instead
         job_id = row.get("id")
         pid = row.get("pid", None)
-        cwd = row.get("cwd")
         valid_pid = pid is None or (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0)
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id) or not valid_pid:
             # A malformed row must never read as "stopped" or "absent": refuse to act.
@@ -141,7 +140,7 @@ def parse_inventory(data: bytes) -> tuple[NativeAgent, ...]:
                 job_id=job_id,
                 session_id=_str(row.get("sessionId")),
                 name=_str(row.get("name")),
-                cwd=_folder(cwd),
+                cwd=absolute_path(row.get("cwd")),
                 pid=pid,
                 status=_str(row.get("status")),
                 state=_str(row.get("state")),
@@ -152,13 +151,6 @@ def parse_inventory(data: bytes) -> tuple[NativeAgent, ...]:
             EXIT_FAILED, "native_inventory_failed", "`claude agents` listed a job twice"
         )
     return tuple(agents)
-
-
-def _folder(value: Any) -> Path | None:
-    """An absolute path, or None: a relative one would say where agentview is, not the job."""
-    if not isinstance(value, str) or "\0" in value or not Path(value).is_absolute():
-        return None
-    return Path(value)
 
 
 def _str(value: Any) -> str | None:

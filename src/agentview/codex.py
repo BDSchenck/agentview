@@ -29,7 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from agentview.claude import ClaudeError, claude_environment, model_problem, task_problem
 from agentview.errors import EXIT_FAILED, EXIT_INVALID, EXIT_UNAVAILABLE
@@ -44,6 +44,7 @@ from agentview.sources.codex import (
     failure_reason,
 )
 from agentview.sources.sessions import UUID, process_start
+from agentview.sources.transcripts import complete_lines, parse_record
 
 EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # Error codes that mean no run was left behind. ``launch_unconfirmed`` is not one of them.
@@ -235,18 +236,13 @@ def read_progress(events: Path) -> _Progress:
     """Interpret the ``--json`` output. Unknown events are ignored."""
     try:
         with events.open("rb") as fh:
-            lines = fh.read(MAX_OUTPUT_BYTES).split(b"\n")[:-1]
+            lines = complete_lines(fh.read(MAX_OUTPUT_BYTES))
     except OSError:
         return _Progress()
     thread_id = failure = None
     settled = False
     for line in lines:
-        try:
-            event: Any = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(event, dict):
-            continue
+        event = parse_record(line) or {}
         kind, item = event.get("type"), event.get("item")
         if kind == "thread.started" and thread_id is None:
             value = event.get("thread_id")

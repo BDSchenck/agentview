@@ -11,15 +11,15 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from stat import S_ISLNK, S_ISREG
 from typing import Any, BinaryIO
 
 from agentview.model import ActivityKind, SessionRecord, Subagent, ToolCall, TranscriptSummary
-from agentview.paths import is_dir, is_file, project_slug, sanitize_display
+from agentview.paths import absolute_path, is_dir, is_file, project_slug, sanitize_display
 
 TAIL_WINDOWS = (256 * 1024, 1024 * 1024, 4 * 1024 * 1024)
 MAX_LINE_BYTES = 1024 * 1024
@@ -66,8 +66,19 @@ _TOOL_PHRASES = {
     "TodoWrite": "planning",
     "SendMessage": "sending a message",
 }
-_SHELL_TOOLS = {"Bash", "PowerShell"}
-_FILE_TOOLS = {"Read", "Edit", "MultiEdit", "Write", "NotebookEdit"}
+# What a tool acts on: which of its inputs says so, and what kind of thing that is.
+_TARGETS: dict[str, tuple[tuple[str, ...], ActivityKind]] = {
+    **dict.fromkeys(("Bash", "PowerShell"), (("command",), "command")),
+    **dict.fromkeys(
+        ("Read", "Edit", "MultiEdit", "Write", "NotebookEdit"),
+        (("file_path", "notebook_path", "path"), "file"),
+    ),
+    **dict.fromkeys(("Grep", "Glob"), (("pattern",), "pattern")),
+    "WebFetch": (("url",), "url"),
+    "WebSearch": (("query",), "query"),
+    **dict.fromkeys(("Agent", "Task"), (("description", "prompt"), "text")),
+    "Skill": (("skill", "name"), "text"),
+}
 
 
 # --------------------------------------------------------------------------- interpretation
@@ -113,7 +124,7 @@ def is_test_command(command: str) -> bool:
 
 def doing_phrase(tool: str, tool_input: Mapping[str, Any]) -> str:
     """A short lower-case phrase describing what a tool call is doing."""
-    if tool in _SHELL_TOOLS:
+    if tool in ("Bash", "PowerShell"):
         command = tool_input.get("command")
         if isinstance(command, str) and is_test_command(command):
             return "running tests"
@@ -145,48 +156,19 @@ def without_leading_cd(command: str) -> str:
 
 def activity_target(tool: str, tool_input: Mapping[str, Any]) -> tuple[str, ActivityKind]:
     """What a tool call acts on, for the ACTIVITY feed."""
-
-    def pick(*keys: str) -> str | None:
-        for key in keys:
-            value = tool_input.get(key)
-            if isinstance(value, str) and value.strip():
-                return value
-        return None
-
-    if tool in _SHELL_TOOLS:
-        command = pick("command")
-        if command:
-            shown = _first_line(without_leading_cd(command))
-            return sanitize_display(shown, limit=MAX_TARGET_CHARS), "command"
-    elif tool in _FILE_TOOLS:
-        path = pick("file_path", "notebook_path", "path")
-        if path:
-            return path, "file"
-    elif tool in ("Grep", "Glob"):
-        pattern = pick("pattern")
-        if pattern:
-            return sanitize_display(pattern, limit=MAX_TARGET_CHARS), "pattern"
-    elif tool == "WebFetch":
-        url = pick("url")
-        if url:
-            return sanitize_display(url, limit=MAX_TARGET_CHARS), "url"
-    elif tool == "WebSearch":
-        query = pick("query")
-        if query:
-            return sanitize_display(query, limit=MAX_TARGET_CHARS), "query"
-    elif tool in ("Agent", "Task"):
-        description = pick("description", "prompt")
-        if description:
-            return sanitize_display(description, limit=MAX_TARGET_CHARS), "text"
-    elif tool == "Skill":
-        skill = pick("skill", "name")
-        if skill:
-            return sanitize_display(skill, limit=MAX_TARGET_CHARS), "text"
-    for key in sorted(tool_input):
-        value = tool_input[key]
-        if isinstance(value, str) and value.strip() and len(value) <= 400:
-            return sanitize_display(value, limit=MAX_TARGET_CHARS), "text"
-    return "—", "text"
+    keys, kind = _TARGETS.get(tool, ((), "text"))
+    given = (tool_input.get(key) for key in keys)
+    value = next((v for v in given if isinstance(v, str) and v.strip()), None)
+    if value is None:  # any short text it was given
+        kind = "text"
+        others = (tool_input[key] for key in sorted(tool_input))
+        texts = (v for v in others if isinstance(v, str) and v.strip() and len(v) <= 400)
+        value = next(texts, "—")
+    if kind == "file":
+        return value, kind
+    if kind == "command":
+        value = _first_line(without_leading_cd(value))
+    return sanitize_display(value, limit=MAX_TARGET_CHARS), kind
 
 
 def _prompt_text(record: Mapping[str, Any]) -> str | None:
@@ -256,102 +238,112 @@ def _is_tool_result(record: Mapping[str, Any]) -> bool:
     )
 
 
-def _absolute_path(value: Any) -> Path | None:
-    if isinstance(value, str) and value.strip():
-        path = Path(value)
-        if path.is_absolute():
-            return path
-    return None
+@dataclass
+class Fold:
+    """What the records of a session add up to, whichever CLI wrote them. They are added in file
+    order, each with its byte offset, which gives tool calls without an id a stable identity."""
+
+    cwd: Path | None = None
+    latest_at: datetime | None = None
+    prompt: str | None = None
+    prompt_at: datetime | None = None
+    phrase: str | None = None  # what the last record says it is doing
+    context: int | None = None
+    closing: str | None = None  # of the last reply, until something follows it
+    tools: dict[str, ToolCall] = field(default_factory=dict)
+
+    def dated(self, record: Mapping[str, Any]) -> datetime | None:
+        """The record's time, which may be the latest so far."""
+        at = parse_timestamp(record.get("timestamp"))
+        if at is not None and (self.latest_at is None or at > self.latest_at):
+            self.latest_at = at
+        return at
+
+    def call(
+        self,
+        call_id: str,
+        tool: str,
+        tool_input: Mapping[str, Any],
+        at: datetime | None,
+        cwd: Path | None,
+    ) -> None:
+        target, target_kind = activity_target(tool, tool_input)
+        self.tools.pop(call_id, None)
+        self.tools[call_id] = ToolCall(call_id, at, tool, target, target_kind, cwd)
+        while len(self.tools) > MAX_TOOLS:
+            del self.tools[next(iter(self.tools))]
+
+
+@dataclass
+class _ClaudeFold(Fold):
+    sidechains: bool = False  # whether records marked as a subagent's are the session's own
+    title: str | None = None
+    typed: str | None = None  # Claude Code's own note of the last prompt
+
+    def add(self, offset: int, record: Mapping[str, Any]) -> None:
+        kind = record.get("type")
+        if not isinstance(kind, str) or kind not in _RELEVANT_TYPES:
+            return
+        if record.get("isSidechain") is True and not self.sidechains:
+            return
+        cwd = record.get("cwd")
+        here = Path(cwd) if isinstance(cwd, str) and Path(cwd).is_absolute() else None
+        self.cwd = here or self.cwd
+        at = self.dated(record)
+        if kind == "ai-title":
+            if isinstance(record.get("aiTitle"), str):
+                self.title = sanitize_display(record["aiTitle"], limit=120) or self.title
+        elif kind == "last-prompt":
+            for key in ("lastPrompt", "prompt"):
+                if isinstance(record.get(key), str):
+                    self.typed = sanitize_display(record[key], limit=MAX_PROMPT_CHARS)
+        elif kind == "assistant":
+            message = record.get("message")
+            if isinstance(message, dict):
+                self.context = context_tokens(message.get("usage")) or self.context
+                if isinstance(message.get("content"), list):
+                    self._reply(message["content"], at, offset, here)
+        elif _is_tool_result(record):
+            self.phrase = "thinking"
+        elif (text := _prompt_text(record)) is not None:
+            self.prompt, self.prompt_at, self.phrase, self.closing = text, at, "thinking", None
+
+    def _reply(
+        self, content: list[Any], at: datetime | None, offset: int, cwd: Path | None
+    ) -> None:
+        for index, block in enumerate(content):
+            kind = block.get("type") if isinstance(block, dict) else None
+            if kind == "tool_use" and isinstance(block.get("name"), str):
+                name = sanitize_display(block["name"], limit=MAX_TOOL_NAME_CHARS) or "?"
+                tool_input = block["input"] if isinstance(block.get("input"), dict) else {}
+                call_id = block["id"] if isinstance(block.get("id"), str) else None
+                self.call(call_id or f"offset:{offset}:{index}", name, tool_input, at, cwd)
+                self.phrase, self.closing = doing_phrase(name, tool_input), None
+            elif kind == "thinking":
+                self.phrase = "thinking"
+            elif kind == "text" and str(block.get("text", "")).strip():
+                self.phrase = "writing a reply"
+                self.closing = closing_line(str(block["text"]))
 
 
 def summarize_records(
     records: list[tuple[int, dict[str, Any]]], path: Path | None
 ) -> TranscriptSummary:
-    """Interpret transcript records (in file order) into a summary.
-
-    ``records`` holds ``(byte_offset, record)`` pairs; the offset gives tool calls without an id
-    a stable identity.
-    """
-    latest_cwd: Path | None = None
-    latest_at: datetime | None = None
-    title: str | None = None
-    prompt: str | None = None
-    prompt_at: datetime | None = None
-    fallback_prompt: str | None = None
-    doing: str | None = None
-    tools: dict[str, ToolCall] = {}
-    context: int | None = None
-    closing: str | None = None
-    skip_sidechains = not is_subagent_transcript(path)
-
+    """Interpret transcript records, as ``(byte offset, record)`` in file order."""
+    fold = _ClaudeFold(sidechains=is_subagent_transcript(path))
     for offset, record in records:
-        kind = record.get("type")
-        if not isinstance(kind, str) or kind not in _RELEVANT_TYPES:
-            continue
-        if skip_sidechains and record.get("isSidechain") is True:
-            continue
-        cwd = _absolute_path(record.get("cwd"))
-        if cwd is not None:
-            latest_cwd = cwd
-        at = parse_timestamp(record.get("timestamp"))
-        if at is not None and (latest_at is None or at > latest_at):
-            latest_at = at
-
-        if kind == "ai-title":
-            if isinstance(record.get("aiTitle"), str):
-                title = sanitize_display(record["aiTitle"], limit=120) or title
-        elif kind == "last-prompt":
-            for key in ("lastPrompt", "prompt"):
-                if isinstance(record.get(key), str):
-                    fallback_prompt = sanitize_display(record[key], limit=MAX_PROMPT_CHARS)
-        elif kind == "assistant":
-            message = record.get("message")
-            if isinstance(message, dict):
-                context = context_tokens(message.get("usage")) or context
-            content = message.get("content") if isinstance(message, dict) else None
-            if not isinstance(content, list):
-                continue
-            for index, block in enumerate(content):
-                if not isinstance(block, dict):
-                    continue
-                block_type = block.get("type")
-                if block_type == "tool_use" and isinstance(block.get("name"), str):
-                    name = sanitize_display(block["name"], limit=MAX_TOOL_NAME_CHARS) or "?"
-                    raw_input = block.get("input")
-                    tool_input: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
-                    target, target_kind = activity_target(name, tool_input)
-                    call_id = block.get("id") if isinstance(block.get("id"), str) else None
-                    call_id = call_id or f"offset:{offset}:{index}"
-                    tools.pop(call_id, None)
-                    tools[call_id] = ToolCall(call_id, at, name, target, target_kind, cwd)
-                    doing = doing_phrase(name, tool_input)
-                    closing = None
-                elif block_type == "thinking":
-                    doing = "thinking"
-                elif block_type == "text" and str(block.get("text", "")).strip():
-                    doing = "writing a reply"
-                    closing = closing_line(str(block["text"]))
-        elif kind == "user":
-            if _is_tool_result(record):
-                doing = "thinking"
-                continue
-            text = _prompt_text(record)
-            if text is not None:
-                prompt, prompt_at, doing, closing = text, at, "thinking", None
-
-    recent = tuple(list(tools.values())[-MAX_TOOLS:])
+        fold.add(offset, record)
     return TranscriptSummary(
         path=path,
-        latest_cwd=latest_cwd,
-        latest_at=latest_at,
-        title=title,
-        latest_prompt=prompt or fallback_prompt,
-        latest_prompt_at=prompt_at,
-        doing=doing,
-        tools=recent,
-        tail_limited=False,
-        context_tokens=context,
-        closing_text=closing,
+        latest_cwd=fold.cwd,
+        latest_at=fold.latest_at,
+        title=fold.title,
+        latest_prompt=fold.prompt or fold.typed,
+        latest_prompt_at=fold.prompt_at,
+        doing=fold.phrase,
+        tools=tuple(fold.tools.values()),
+        context_tokens=fold.context,
+        closing_text=fold.closing,
     )
 
 
@@ -375,6 +367,26 @@ def context_tokens(usage: Any) -> int | None:
 # --------------------------------------------------------------------------- file reading
 
 
+def complete_lines(data: bytes) -> list[bytes]:
+    return data.split(b"\n")[:-1]  # the last piece has no newline yet: it is still being written
+
+
+def parse_record(line: bytes) -> dict[str, Any] | None:
+    """One line of a JSONL file, or ``None`` when it does not hold a JSON object."""
+    try:
+        record = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def modified_at(path: Path) -> datetime | None:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 def iter_tail_records(path: Path, window: int) -> tuple[list[tuple[int, dict[str, Any]]], bool]:
     """Parse the complete JSON lines in the last ``window`` bytes of ``path``.
 
@@ -394,29 +406,13 @@ def iter_tail_records(path: Path, window: int) -> tuple[list[tuple[int, dict[str
         position += newline + 1
         data = data[newline + 1 :]
     records: list[tuple[int, dict[str, Any]]] = []
-    for line in _complete_lines(data):
+    for line in complete_lines(data):
         offset = position
         position += len(line) + 1
-        if len(line) > MAX_LINE_BYTES or not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(record, dict):
+        record = parse_record(line) if len(line) <= MAX_LINE_BYTES else None
+        if record is not None:
             records.append((offset, record))
     return records, start == 0
-
-
-def _complete_lines(data: bytes) -> Iterator[bytes]:
-    lines = data.split(b"\n")
-    yield from lines[:-1]  # the last piece has no newline yet: it is still being written
-
-
-@dataclass
-class _CacheEntry:
-    key: tuple[int, int]
-    summary: TranscriptSummary
 
 
 class TranscriptReader:
@@ -427,7 +423,7 @@ class TranscriptReader:
     ) -> None:
         self.projects = claude_home / "projects"
         self._monotonic = monotonic
-        self._summaries: dict[Path, _CacheEntry] = {}
+        self._summaries: dict[Path, tuple[tuple[int, int], TranscriptSummary]] = {}
         # path -> (file identity, bytes looked at, the first prompt if it was among them)
         self._tasks: dict[Path, tuple[tuple[int, int], int, str | None]] = {}
         self._located: dict[str, tuple[float, Path | None]] = {}
@@ -463,16 +459,16 @@ class TranscriptReader:
     def summarize(self, path: Path | None) -> TranscriptSummary:
         """Summarise a transcript's tail, widening the window if the answer is not in it."""
         if path is None:
-            return _empty_summary(None)
+            return TranscriptSummary(None)
         try:
             stat = path.stat()
         except OSError:
-            return _empty_summary(path)
+            return TranscriptSummary(path)
         key = (stat.st_size, stat.st_mtime_ns)
         cached = self._summaries.get(path)
-        if cached and cached.key == key:
-            return cached.summary
-        summary = _empty_summary(path)
+        if cached and cached[0] == key:
+            return cached[1]
+        summary = TranscriptSummary(path)
         for window in TAIL_WINDOWS:
             try:
                 records, whole = iter_tail_records(path, window)
@@ -482,8 +478,8 @@ class TranscriptReader:
             if (summary.latest_prompt and summary.doing) or whole:
                 break
         else:
-            summary = _with_tail_limited(summary)
-        self._summaries[path] = _CacheEntry(key, summary)
+            summary = replace(summary, tail_limited=True)
+        self._summaries[path] = (key, summary)
         return summary
 
     def first_prompt(self, path: Path | None) -> str | None:
@@ -505,19 +501,13 @@ class TranscriptReader:
         except OSError:
             return None
         found: str | None = None
-        for line in _complete_lines(data):
-            if b'"user"' not in line:
+        for line in complete_lines(data):
+            record = parse_record(line) if b'"user"' in line else None
+            if record is None or record.get("type") != "user" or record.get("isSidechain") is True:
                 continue
-            try:
-                record = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(record, dict) or record.get("type") != "user":
-                continue
-            if record.get("isSidechain") is not True:
-                found = _prompt_text(record)
-                if found is not None:
-                    break
+            found = _prompt_text(record)
+            if found is not None:
+                break
         self._tasks[path] = (identity, len(data), found)
         return found
 
@@ -530,13 +520,8 @@ class TranscriptReader:
 
     def subagents_written_at(self, parent_path: Path, session_id: str) -> datetime | None:
         """When any of a session's subagents, running or finished, last wrote its transcript."""
-        written: list[datetime] = []
-        for path in self.subagent_files(parent_path, session_id):
-            try:
-                written.append(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc))
-            except (OSError, OverflowError, ValueError):
-                continue
-        return max(written, default=None)
+        written = map(modified_at, self.subagent_files(parent_path, session_id))
+        return max((at for at in written if at is not None), default=None)
 
     def project_folders(self) -> tuple[list[Path], bool]:
         """The project folders, and whether all of them could be listed."""
@@ -559,16 +544,13 @@ class TranscriptReader:
             return []
         dated: list[tuple[datetime, Path]] = []
         for path in self.subagent_files(parent_path, session.session_id):
-            try:
-                modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
-            except (OSError, OverflowError, ValueError):
-                continue
-            if now - modified <= SUBAGENT_ACTIVITY_WINDOW:
+            modified = modified_at(path)
+            if modified is not None and now - modified <= SUBAGENT_ACTIVITY_WINDOW:
                 dated.append((modified, path))
         dated.sort(reverse=True)
         result: list[tuple[Subagent, TranscriptSummary, bool]] = []
         for modified, path in sorted(dated[:MAX_SUBAGENT_FILES], key=lambda item: item[1]):
-            meta = _read_meta(path.with_name(path.name[: -len(".jsonl")] + ".meta.json"))
+            meta = read_meta(path.with_name(path.name[: -len(".jsonl")] + ".meta.json"))
             running = meta.get("finished") is not True and now - modified <= SUBAGENT_RECENT
             summary = self.summarize(path)
             result.append((_subagent(session, path, meta, summary, modified), summary, running))
@@ -651,20 +633,14 @@ def latest_cwd(path: Path) -> tuple[Path | None, bool]:
     for line in reversed(lines):
         if not line.strip():
             continue
-        try:
-            record = json.loads(line) if len(line) <= MAX_LINE_BYTES else None
-        except (ValueError, RecursionError):
-            record = None
-        if not isinstance(record, dict):
+        record = parse_record(line) if len(line) <= MAX_LINE_BYTES else None
+        if record is None:
             return None, False
         if record.get("isSidechain") is True and not subagent:
             continue  # a subagent's record inside its parent's transcript
-        cwd = record.get("cwd")
-        if cwd is None:
-            continue
-        if not isinstance(cwd, str) or "\0" in cwd or not Path(cwd).is_absolute():
-            return None, False
-        return Path(cwd), True
+        if record.get("cwd") is not None:
+            folder = absolute_path(record["cwd"])
+            return folder, folder is not None
     return None, size <= window
 
 
@@ -740,10 +716,6 @@ def _subagent(
 
 def read_meta(path: Path) -> dict[str, Any]:
     """A subagent's ``.meta.json``, or ``{}`` when it is missing, unreadable or not an object."""
-    return _read_meta(path)
-
-
-def _read_meta(path: Path) -> dict[str, Any]:
     try:
         with open_regular(path) as fh:
             raw = fh.read(MAX_META_BYTES + 1)
@@ -753,11 +725,3 @@ def _read_meta(path: Path) -> dict[str, Any]:
     except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def _empty_summary(path: Path | None) -> TranscriptSummary:
-    return TranscriptSummary(path, None, None, None, None, None, None, (), False)
-
-
-def _with_tail_limited(summary: TranscriptSummary) -> TranscriptSummary:
-    return replace(summary, tail_limited=True)

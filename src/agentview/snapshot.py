@@ -43,7 +43,7 @@ from agentview.sources.codex import CodexReader, CodexSession, subagent_running
 from agentview.sources.git import GitReader, RepoState, in_linked_worktree
 from agentview.sources.jobs import BackgroundJob, JobReader
 from agentview.sources.sessions import SessionReader, pid_liveness, without_shared_jobs
-from agentview.sources.transcripts import TranscriptReader
+from agentview.sources.transcripts import TranscriptReader, modified_at
 from agentview.sources.usage import UsageLedger
 
 MAX_ACTIVITY = 100
@@ -477,11 +477,8 @@ class SnapshotBuilder:
         return Today(local_date, agents, totals.tool_calls, totals.tokens_in, totals.tokens_out)
 
     def _modified_on(self, path: Path, day: date) -> bool:
-        try:
-            modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
-            return modified.astimezone(self.local_tz).date() == day
-        except (OSError, OverflowError, ValueError):
-            return False
+        modified = modified_at(path)
+        return modified is not None and self.usage.local_date(modified) == day
 
     def _transcripts_today(self, day: date) -> dict[Path, str]:
         """Every transcript and subagent transcript written to today, with its session's id.
