@@ -560,6 +560,13 @@ class CodexReader:
                 continue
             if wanted or include_all or self._worth_listing(rollout, meta, now):
                 listed.append(self._session(rollout, meta))
+        notice = f"skipped {odd} Codex session(s) in a format agentview does not understand"
+        return listed + self._recent_children(rollouts, listed, now), (notice,) if odd else ()
+
+    def _recent_children(
+        self, rollouts: list[_Rollout], listed: list[CodexSession], now: datetime
+    ) -> list[CodexSession]:
+        """The subagents of listed sessions that run or were written to lately, newest first."""
         shown = {s.meta.thread_id for s in listed}
         parents = {r.meta.thread_id: r.meta.parent_id for r in rollouts if r.meta}
         children: list[CodexSession] = []
@@ -574,8 +581,7 @@ class CodexReader:
                 now - _modified(rollout) <= SUBAGENT_ACTIVITY_WINDOW
             ):
                 children.append(self._session(rollout, replace(meta, root_id=root)))
-        notice = f"skipped {odd} Codex session(s) in a format agentview does not understand"
-        return listed + children, (notice,) if odd else ()
+        return children
 
     def occupants(self, now: datetime) -> list[Occupant]:
         """Every session of any kind that is, or may be, running, and where it works. For close,

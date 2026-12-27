@@ -17,7 +17,7 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +39,7 @@ RESERVED_NAMES = frozenset(
 )
 BRANCH_PREFIX = "agentview/"
 _FIELDS = ("session_id", "job_id", "name", "repo", "common_dir", "worktree", "branch", "base")
+_CODEX_FIELDS = ("sandbox", "pid", "process_start", "run_directory")
 
 
 class RecordError(Exception):
@@ -137,17 +138,9 @@ class ManagedStore:
         """Write atomically: a crash leaves the old record or the new one, never half of one."""
         _check(record)
         target = self.path_for(record.common_dir, record.name)
-        payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION}
-        for field in _FIELDS:
-            value = getattr(record, field)
-            payload[field] = value.as_posix() if isinstance(value, Path) else value
-        if (run := record.codex) is not None:
-            payload["codex"] = {
-                "sandbox": run.sandbox,
-                "pid": run.pid,
-                "process_start": run.process_start,
-                "run_directory": run.run_directory.as_posix() if run.run_directory else None,
-            }
+        payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION, **_plain(record, _FIELDS)}
+        if record.codex is not None:
+            payload["codex"] = _plain(record.codex, _CODEX_FIELDS)
         data = (json.dumps(payload, indent=2) + "\n").encode("ascii")
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -172,29 +165,23 @@ class ManagedStore:
             raise RecordError(f"could not delete the agent record {target}") from exc
 
     @contextmanager
-    def lock(
-        self,
-        *,
-        wait: float | None = None,
-        sleep: Callable[[float], None] = time.sleep,
-        monotonic: Callable[[], float] = time.monotonic,
-    ) -> Iterator[None]:
+    def lock(self) -> Iterator[None]:
         """One lifecycle command at a time per Claude home. Commands started together (an
-        agent's parallel tool calls) queue: each waits up to ``wait`` seconds for its turn."""
+        agent's parallel tool calls) queue: each waits up to ``lock_wait`` seconds for its turn."""
         path = self.directory / "lifecycle.lock"
-        deadline = monotonic() + (self.lock_wait if wait is None else wait)
+        deadline = time.monotonic() + self.lock_wait
         while True:
             try:
                 self.directory.mkdir(parents=True, exist_ok=True)
                 handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 break
             except FileExistsError:
-                if monotonic() >= deadline:
+                if time.monotonic() >= deadline:
                     raise LockError(
                         f"another agentview spawn, send or close is running (lock: {path}). If none "
                         "is, delete that file and retry."
                     ) from None
-                sleep(LOCK_POLL)
+                time.sleep(LOCK_POLL)
             except OSError as exc:
                 raise LockError(f"could not create the lifecycle lock {path}") from exc
         try:
@@ -240,6 +227,11 @@ class ManagedStore:
         return record
 
 
+def _plain(part: ManagedAgent | CodexProcess, fields: Sequence[str]) -> dict[str, Any]:
+    values = {field: getattr(part, field) for field in fields}
+    return {k: v.as_posix() if isinstance(v, Path) else v for k, v in values.items()}
+
+
 def _text(value: Any) -> str:
     if not isinstance(value, str) or not value or "\0" in value:
         raise ValueError("expected a non-empty string")
@@ -251,12 +243,7 @@ def _optional(value: Any) -> str | None:
 
 
 def _codex(data: Any) -> CodexProcess:
-    if not isinstance(data, dict) or set(data) != {
-        "sandbox",
-        "pid",
-        "process_start",
-        "run_directory",
-    }:
+    if not isinstance(data, dict) or set(data) != set(_CODEX_FIELDS):
         raise ValueError("unknown Codex fields")
     directory = _optional(data["run_directory"])
     return CodexProcess(

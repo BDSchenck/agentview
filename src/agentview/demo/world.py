@@ -31,7 +31,7 @@ from typing import Any, Literal
 
 from agentview.colors import AGENT_STYLES, agent_color
 from agentview.demo.manager_pane import Conversation, read_conversation
-from agentview.demo.timeline import timeline
+from agentview.demo.timeline import HARBOR_README, ORBIT_README, timeline
 from agentview.model import MANAGER_NAME, utc_stamp
 from agentview.paths import project_slug
 from agentview.snapshot import SnapshotBuilder
@@ -70,11 +70,7 @@ _CONTEXT_START = {MANAGER_NAME: 46_000, "api": 31_000, "ui": 14_000, "tests": 9_
 
 HARBOR_FILES = {
     ".gitignore": "__pycache__/\n*.py[cod]\n",
-    "README.md": (
-        "# harbor\n\nA tiny service and dashboard example.\n\n"
-        "Run the CLI with `python -m src.cli`.\n"
-        "Run tests with `python -m unittest discover -s tests -v`.\n"
-    ),
+    "README.md": HARBOR_README,
     "src/__init__.py": "",
     "src/api.py": 'def status():\n    return {"ok": True}\n',
     "src/dashboard.py": 'def empty_state():\n    return "Nothing here."\n',
@@ -97,7 +93,7 @@ HARBOR_FILES = {
 }
 ORBIT_FILES = {
     ".gitignore": "__pycache__/\n*.py[cod]\n",
-    "README.md": "# orbit\n\nA tiny command-line example.\n\nSee `docs/quickstart.md`.\n",
+    "README.md": ORBIT_README,
     "docs/quickstart.md": "# Quick start\n\nExample coming soon.\n",
     "src/orbit.py": (
         "import argparse\n\n\ndef main():\n"

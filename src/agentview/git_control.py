@@ -18,7 +18,7 @@ from typing import Any
 
 from agentview.errors import EXIT_FAILED, EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE, CommandError
 from agentview.paths import exists, normalize_path
-from agentview.sources.git import git_environment
+from agentview.sources.git import git_environment, worktree_records
 
 QUERY_TIMEOUT = 20.0
 CHANGE_TIMEOUT = 60.0
@@ -85,13 +85,16 @@ class GitControl:
                 EXIT_FAILED, "git_query_failed", f"could not run `git {args[0]}`"
             ) from exc
 
-    def _out(self, cwd: Path, *args: str) -> str:
+    def _query(self, cwd: Path, *args: str, shown: str = "") -> bytes:
+        """The output, or an error that names the command as ``shown``: by default its first words."""
         result = self._run(cwd, *args)
         if result.returncode != 0:
-            raise GitError(
-                EXIT_FAILED, "git_query_failed", f"`git {' '.join(args[:2])}` failed in {cwd}"
-            )
-        return str(result.stdout.decode("utf-8", errors="replace")).strip()
+            shown = shown or " ".join(args[:2])
+            raise GitError(EXIT_FAILED, "git_query_failed", f"`git {shown}` failed in {cwd}")
+        return bytes(result.stdout)
+
+    def _out(self, cwd: Path, *args: str) -> str:
+        return self._query(cwd, *args).decode("utf-8", errors="replace").strip()
 
     # ---------------------------------------------------------------- queries
 
@@ -115,26 +118,16 @@ class GitControl:
         result = self._run(cwd, "worktree", "list", "--porcelain", "-z")
         if result.returncode != 0:
             raise GitError(EXIT_FAILED, "git_query_failed", "`git worktree list` failed")
-        entries: list[LinkedWorktree] = []
-        record: dict[str, str] = {}
-        for token in [*os.fsdecode(result.stdout).split("\0"), ""]:
-            if token:
-                key, _, value = token.partition(" ")
-                record[key] = value
-                continue
-            if "worktree" in record:
-                branch = record.get("branch")
-                entries.append(
-                    LinkedWorktree(
-                        path=Path(record["worktree"]),
-                        branch=branch.removeprefix("refs/heads/") if branch else None,
-                        head=record.get("HEAD"),
-                        locked="locked" in record,
-                        prunable="prunable" in record,
-                    )
-                )
-            record = {}
-        return tuple(entries)
+        return tuple(
+            LinkedWorktree(
+                path=Path(record["worktree"]),
+                branch=record.get("branch", "").removeprefix("refs/heads/") or None,
+                head=record.get("HEAD"),
+                locked="locked" in record,
+                prunable="prunable" in record,
+            )
+            for record in worktree_records(os.fsdecode(result.stdout))
+        )
 
     def valid_branch_name(self, cwd: Path, name: str) -> bool:
         if not name or name.startswith(("-", "refs/")):
@@ -172,17 +165,16 @@ class GitControl:
 
     def is_clean(self, cwd: Path) -> bool:
         """No staged, unstaged or untracked changes (submodules included)."""
-        out = self._run(
+        out = self._query(
             cwd,
             "status",
             "--porcelain=v2",
             "-z",
             "--untracked-files=all",
             "--ignore-submodules=none",
+            shown="status",
         )
-        if out.returncode != 0:
-            raise GitError(EXIT_FAILED, "git_query_failed", f"`git status` failed in {cwd}")
-        return not out.stdout.strip(b"\0")
+        return not out.strip(b"\0")
 
     def ignored_files(self, cwd: Path, *, skip: Sequence[str] = ()) -> list[str]:
         """Ignored files, which ``git worktree remove`` deletes along with the worktree.
@@ -190,7 +182,7 @@ class GitControl:
         Directories named in ``skip`` (regenerable caches) are not listed, or even walked.
         """
         excludes = [f":(exclude,glob)**/{name}/**" for name in skip]
-        out = self._run(
+        out = self._query(
             cwd,
             "ls-files",
             "--others",
@@ -200,27 +192,18 @@ class GitControl:
             "--",
             ".",
             *excludes,
+            shown="ls-files",
         )
-        if out.returncode != 0:
-            raise GitError(EXIT_FAILED, "git_query_failed", f"`git ls-files` failed in {cwd}")
-        return [p for p in os.fsdecode(out.stdout).split("\0") if p]
+        return [p for p in os.fsdecode(out).split("\0") if p]
 
     def hidden_changes(self, cwd: Path) -> bool:
         """Files marked assume-unchanged or skip-worktree, whose edits ``git status`` hides."""
-        out = self._run(cwd, "ls-files", "-v", "-z")
-        if out.returncode != 0:
-            raise GitError(EXIT_FAILED, "git_query_failed", f"`git ls-files -v` failed in {cwd}")
-        tags = [entry[:1] for entry in os.fsdecode(out.stdout).split("\0") if entry]
-        return any(tag.islower() or tag == "S" for tag in tags)
+        entries = os.fsdecode(self._query(cwd, "ls-files", "-v", "-z")).split("\0")
+        return any(tag.islower() or tag == "S" for tag in (entry[:1] for entry in entries))
 
     def populated_submodules(self, cwd: Path) -> bool:
         """Checked-out submodules, which ``git worktree remove`` refuses to remove."""
-        out = self._run(cwd, "ls-files", "--stage", "-z")
-        if out.returncode != 0:
-            raise GitError(
-                EXIT_FAILED, "git_query_failed", f"`git ls-files --stage` failed in {cwd}"
-            )
-        for entry in os.fsdecode(out.stdout).split("\0"):
+        for entry in os.fsdecode(self._query(cwd, "ls-files", "--stage", "-z")).split("\0"):
             meta, _, path = entry.partition("\t")
             if meta.startswith("160000 ") and any((cwd / path).glob("*")):
                 return True

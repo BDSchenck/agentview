@@ -24,6 +24,7 @@ from rich.text import Text
 
 from agentview import __version__
 from agentview.codex import open_command
+from agentview.errors import EXIT_INVALID, EXIT_OK
 from agentview.managed import ManagedStore, codex_names, managed_directory
 from agentview.model import MANAGER_NAME, Agent, Snapshot, snapshot_to_dict
 from agentview.paths import (
@@ -44,9 +45,6 @@ if TYPE_CHECKING:
     from agentview.demo.manager_pane import Conversation
     from agentview.keys import Event, KeyReader
     from agentview.lifecycle import Command
-
-EXIT_OK = 0
-EXIT_USAGE = 2
 
 
 def parse_interval(value: str) -> float:
@@ -276,7 +274,7 @@ def run_watch(
 
     if not console.is_terminal:
         console.print("--watch needs an interactive terminal", style="red")
-        return EXIT_USAGE
+        return EXIT_INVALID
     watch = _Watch(console, collect, interval, frame, opener)
     try:
         with (
