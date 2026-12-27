@@ -109,7 +109,8 @@ its worktree, and that everything is committed and merged. It never forces anyth
 
 ## Good to know
 
-- **Local and private.** No server, telemetry, hooks or settings changes. agentview uses the network
+- **Local and private.** No server, no telemetry, and no hooks or other changes in your settings; only
+  agentmanager's own session has two hooks, which keep its open work in view. agentview uses the network
   only for work that you `land` ([privacy](docs/GUIDE.md#privacy)).
 - **Defensive.** Malformed or hostile session files are skipped, and escape sequences are stripped
   from everything displayed ([what it trusts](SECURITY.md)).

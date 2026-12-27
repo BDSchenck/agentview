@@ -3,7 +3,8 @@
 The readout opens in a split pane when the terminal supports it (tmux, or Windows Terminal),
 and Claude Code runs in the current pane with ``AGENTMANAGER.md`` appended to its system prompt.
 agentmanager runs with permissions bypassed, like the agents it spawns, unless
-``--ask-permissions`` is given.
+``--ask-permissions`` is given. Two hooks, given to this one session on its command line, show it its
+notes and say what a compaction has to keep (see ``notes.py``).
 Every process is started from an argument list; nothing goes through a shell. The one
 exception is Windows itself: it runs a ``.cmd`` wrapper (as npm installs ``claude``) through
 ``cmd.exe``, so such a command is refused if any part of it is something cmd.exe would interpret.
@@ -12,6 +13,7 @@ exception is Windows itself: it runs a ``.cmd`` wrapper (as npm installs ``claud
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -23,14 +25,17 @@ from importlib import resources
 from pathlib import Path
 from typing import BinaryIO
 
+from agentview import notes
 from agentview.cli import parse_interval
 from agentview.colors import MANAGER_COLOR
 from agentview.errors import EXIT_UNAVAILABLE
-from agentview.model import MANAGER_NAME
+from agentview.model import MANAGER_NAME, SessionRecord
 from agentview.paths import (
     batch_file_unsafe,
     claude_home,
     configured_roots,
+    exists,
+    normalize_path,
     project_slug,
     sanitize_display,
 )
@@ -44,6 +49,7 @@ from agentview.sources.transcripts import (
 )
 
 _POWERSHELL_PLAIN = re.compile(r"[A-Za-z0-9_\-./:\\=]+")
+CARRY_ON = "Reconcile the open work in ~/.agentview/now.md with the tools, and go on with what is authorised."
 
 
 def view_command(
@@ -139,6 +145,10 @@ def _answered_manager(fh: BinaryIO) -> bool:
     return False
 
 
+def _transcripts(home: Path, cwd: Path) -> Path:
+    return home / "projects" / project_slug(str(cwd))
+
+
 def last_conversation(home: Path, cwd: Path) -> str | None:
     """The session id of the newest agentmanager conversation held in ``cwd``.
 
@@ -146,7 +156,7 @@ def last_conversation(home: Path, cwd: Path) -> str | None:
     """
     candidates: list[tuple[float, Path]] = []
     try:
-        for path in (home / "projects" / project_slug(str(cwd))).glob("*.jsonl"):
+        for path in _transcripts(home, cwd).glob("*.jsonl"):
             if SESSION_ID.fullmatch(path.stem) and path.is_file():
                 candidates.append((path.stat().st_mtime, path))
     except OSError:
@@ -161,10 +171,53 @@ def last_conversation(home: Path, cwd: Path) -> str | None:
     return None
 
 
-def is_open(home: Path, session_id: str) -> bool:
-    """True when a running Claude Code process may have this conversation open."""
+def is_red(transcript: Path) -> bool:
+    """Whether a conversation is known to have agentmanager's colour, which it then keeps when it is
+    resumed. One that ``/clear`` began has none."""
+    try:
+        with open_regular(transcript) as fh:
+            for data in _blocks_from_end(fh):
+                if b'"agent-color"' not in data:
+                    continue
+                for line in reversed(complete_lines(data)):
+                    record = parse_record(line) if len(line) <= MAX_LINE_BYTES else None
+                    if record is not None and record.get("type") == "agent-color":
+                        return record.get("agentColor") == MANAGER_COLOR
+    except OSError:
+        pass
+    return False
+
+
+def open_managers(home: Path, conversation: str | None) -> list[SessionRecord]:
+    """The running sessions that may be agentmanager, in any directory: by their name, which they
+    keep through a ``/clear``, or because they have ``conversation`` open."""
     records, _notices = SessionReader(home).read_all()
-    return any(r.session_id == session_id and r.liveness != "dead" for r in records)
+    return [
+        r
+        for r in records
+        if r.liveness != "dead" and (r.name == MANAGER_NAME or r.session_id == conversation)
+    ]
+
+
+def _is_from(session: SessionRecord, home: Path, cwd: Path) -> bool:
+    """Whether a session belongs to ``cwd``: its transcript stays there when it works elsewhere."""
+    return normalize_path(session.cwd) == normalize_path(cwd) or exists(
+        _transcripts(home, cwd) / f"{session.session_id}.jsonl"
+    )
+
+
+def hook_settings(python: str) -> str:
+    """agentmanager's hooks, as JSON for ``--settings``: for one session, and in no settings file.
+    Claude Code starts them without a shell, and goes on without one that fails or takes too long."""
+
+    def hook(event: str) -> list[dict[str, object]]:
+        arguments = ["-I", notes.__file__, event]
+        return [{"type": "command", "command": python, "args": arguments, "timeout": 5}]
+
+    start = {"matcher": "startup|resume|clear|compact", "hooks": hook("start")}
+    return json.dumps(
+        {"hooks": {"SessionStart": [start], "PreCompact": [{"hooks": hook("compact")}]}}
+    )
 
 
 def claude_command(
@@ -174,10 +227,13 @@ def claude_command(
     ask_permissions: bool = False,
     resume: str | None = None,
     remote_control: str | None = None,
+    settings: str | None = None,
+    carry_on: bool = False,
 ) -> list[str]:
-    """The foreground agentmanager session. Its opening prompt is ``/color``, which Claude Code
-    runs locally, without a model request. ``remote_control`` is the name to show on other
-    devices; an empty string leaves the name to Claude Code."""
+    """The foreground agentmanager session. There is room for one opening prompt: ``/color``, which
+    Claude Code runs locally, without a model request, or with ``carry_on`` the one that makes it go
+    on with its open work. ``remote_control`` is the name to show on other devices; an empty string
+    leaves the name to Claude Code."""
     command = [claude, "-n", MANAGER_NAME]
     if resume is not None:
         command += ["--resume", resume]
@@ -187,7 +243,10 @@ def claude_command(
         )
     if not ask_permissions:
         command.append("--dangerously-skip-permissions")
-    return [*command, "--append-system-prompt-file", str(brief), f"/color {MANAGER_COLOR}"]
+    command += ["--append-system-prompt-file", str(brief)]
+    if settings is not None:
+        command += ["--settings", settings]
+    return [*command, CARRY_ON if carry_on else f"/color {MANAGER_COLOR}"]
 
 
 def display_command(command: Sequence[str], *, windows: bool | None = None) -> str:
@@ -225,13 +284,26 @@ def launch(
         return EXIT_UNAVAILABLE
 
     resume = None
+    carry_on = red = False
     if continue_last:
         home = claude_home(env)
         resume = last_conversation(home, cwd)
-        if resume is not None and is_open(home, resume):
-            print("The last agentmanager conversation is already open; starting a new one.")
+        others = open_managers(home, resume)
+        if any(_is_from(other, home, cwd) for other in others):
+            print("agentmanager is already open in this directory; starting a new conversation.")
             resume = None
+        carry_on = notes.has_open_work()
+        if carry_on and others:  # there is one now.md, and two would start its work twice
+            where = sanitize_display(str(others[0].cwd))
+            print(f"The open work is left to the agentmanager that is open in {where}.")
+            carry_on = False
+        red = (
+            carry_on and resume is not None and is_red(_transcripts(home, cwd) / f"{resume}.jsonl")
+        )
 
+    # A batch file cannot be given JSON safely: cmd.exe interprets its quotes.
+    settings = hook_settings(sys.executable)
+    hooked = not batch_file_unsafe([claude, settings])
     brief = resources.files("agentview").joinpath("AGENTMANAGER.md")
     with resources.as_file(brief) as brief_path:
         command = claude_command(
@@ -240,6 +312,8 @@ def launch(
             ask_permissions=ask_permissions,
             resume=resume,
             remote_control=remote_control,
+            settings=settings if hooked else None,
+            carry_on=carry_on,
         )
         if batch_file_unsafe(command):
             print(
@@ -251,6 +325,10 @@ def launch(
             return EXIT_UNAVAILABLE
         _open_view(roots, interval, include_all, no_split, env, cwd)
         print("Continuing agentmanager here." if resume else "Starting agentmanager here.")
+        if carry_on and not red:  # the one opening prompt is taken
+            print(f"It goes on with its open work first; /color {MANAGER_COLOR} makes it red.")
+        if not hooked:
+            print("It starts without its hooks, which a Windows batch file cannot be given.")
         try:
             process = subprocess.Popen(command, env=manager_environment(env, ask_permissions))
         except OSError:
