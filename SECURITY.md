@@ -9,6 +9,7 @@ agentview is alpha software that runs locally, as you, and has no server or tele
 | Session registry, transcripts and subagent files | Untrusted text. Only regular files are opened, size-bounded, and never through a link in place of the file or a subagent folder. Malformed entries are skipped. |
 | Prompts, names, paths, branches | Escape sequences, control and bidi characters are stripped before anything is drawn. |
 | Repository configuration | Trusted, as it is when you run `git status` yourself: clean filters can run. |
+| agentmanager's notes (`~/.agentview/now.md`) | Shown to agentmanager as they are, with the reminder that they may be stale. Only a regular file of at most 6 KiB, never through a link, and made private (0600). |
 | What GitHub answers (`gh pr list`) | Untrusted text. Pull requests from forks are ignored. |
 | The `claude`, `codex`, `gh` and `git` commands | Trusted, as found on your `PATH`. |
 
@@ -22,6 +23,10 @@ agentview is alpha software that runs locally, as you, and has no server or tele
   request and turn on auto-merge on GitHub, as you. The repository's rules keep a change out whose checks
   failed; only the agent's instructions keep a risky one waiting for your OK. Any process that can use your `gh` can set that status, so it is no proof against
   an agent that means harm.
+- `agentview manager` gives the session it starts two Claude Code hooks, on its command line and not in your
+  settings. They run a file of agentview's, without a shell, that prints agentmanager's notes and what a
+  compaction has to keep. They change nothing but the mode of the notes, and use no network. The
+  agents that it spawns or lands with do not have them.
 - With `--agent codex`, and for `agentview send`, agentview runs `codex exec` itself. Codex's sandbox
   limits its writes unless `--no-sandbox` is given; it does not limit what it reads or the network.
 - Close refuses whenever it cannot establish that nothing would be lost. Its checks narrow, but

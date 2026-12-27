@@ -1,7 +1,7 @@
 # Guide
 
 - [The readout](#the-readout): opening an agent, what the words mean, choosing what is shown
-- [agentmanager](#agentmanager): setup, working with it, permissions
+- [agentmanager](#agentmanager): setup, working with it, how it keeps its place, permissions
 - [spawn, land and close](#spawn-land-and-close): model, longer tasks, pull requests, what close
   checks, the log
 - [Codex agents](#codex-agents)
@@ -67,7 +67,8 @@ it and accept the trust prompt; worktrees created beside it are then trusted too
 it prints the command to run in a second window.
 
 `agentview manager --continue` reopens the last agentmanager conversation held in the current
-directory, or starts a new one if there is none or it is still open. `--remote-control [NAME]`
+directory, or starts a new one if there is none or it is still open. If agentmanager had
+[open work](#how-it-keeps-its-place), it goes on with that by itself. `--remote-control [NAME]`
 connects the session to Claude Code's Remote Control, so you can reach it from your phone or
 claude.ai/code. Together they suit a machine that starts agentmanager by itself.
 
@@ -81,6 +82,10 @@ Add rate limiting to the API and a settings page for it. Land each part once its
 
 - **It writes a brief first**: your own words, what is not included, and examples that show when it is
   done. It shows you that of normal work, and waits for your yes on anything risky.
+- **It fits the process to the work**: a question needs no brief and no landing, a few tiny changes go
+  together, and of large work the first part is built alone, to correct the plan for the rest.
+- **Claude builds.** If you allow Codex, agentmanager uses it for independent tests, audits and work that a
+  builder has failed at, and for new work when Claude reaches its usage limit.
 - **It splits the work** by the files each agent owns, starts independent parts together (about
   three or four at a time unless you ask for more) and lists what is queued. Work that depends on
   another part waits until that part is merged, so it asks you first unless, as here, your
@@ -97,6 +102,27 @@ Add rate limiting to the API and a settings page for it. Land each part once its
 
 These are [instructions to a Claude Code session](../src/agentview/AGENTMANAGER.md), not guarantees.
 What `close` checks is enforced.
+
+### How it keeps its place
+
+Claude Code compacts a long conversation into a summary, and a crash or a power cut can end one. So
+agentmanager is told to keep what matters in files that only it writes: a brief for each request in
+`~/.agentview/briefs/`, with your own words, and its open promises in `~/.agentview/now.md`.
+
+`agentview manager` gives its session two hooks for this. They are on that session's command line, not in
+your settings, so your other sessions do not have them, nor do the agents that it starts.
+
+- **When it starts, resumes or has been compacted** (`SessionStart`), it gets the line "Reconcile before
+  acting; these notes may be stale." and the content of `now.md`. Without that file it gets nothing. If the
+  file cannot be read or is over 6 KiB, it gets one line that says so and where else to look.
+- **Before a compaction** (`PreCompact`), it gets a short instruction on what the summary has to keep.
+  Claude Code shows you that text when it is done.
+
+After `agentview manager --continue`, agentmanager goes on with the work in `now.md` without waiting for a
+message, unless its last conversation is still open elsewhere. If there is no conversation to reopen, it
+goes on in a new one, which is not red in Claude Code until you type `/color red`. To have it forget its
+open work, delete `now.md` or empty it. When a piece of work is done, `/clear` starts a fresh conversation at
+little cost; the hooks print nothing then, and it reads the files itself.
 
 ### Permissions
 
@@ -262,7 +288,9 @@ Other codes mean that it could not wait, for example 4 when no such agent is kno
 
 ## Privacy
 
-agentview installs no hooks and changes no settings, and uses the network only for work that you land.
+agentview installs no hooks and changes no settings, and uses the network only for work that you land. Only
+agentmanager's own session has two hooks, [which print its notes](#how-it-keeps-its-place) and need no
+network.
 
 - **`agentview land` is the one part that causes network use.** The agent it starts pushes the branch and
   opens a pull request on GitHub, with your account; on a public repository everybody can read both, and
@@ -279,6 +307,8 @@ agentview installs no hooks and changes no settings, and uses the network only f
   `agentview/<name>`, and the agents in them. Under `~/.agentview/` they keep a small record per agent
   (names, ids and paths, never the task), the brief of a change that is being landed, and the [log](#what-happened-while-you-were-away) (the same,
   plus times, commit ids and result codes), which only you can read.
+- **agentmanager's own files**, `~/.agentview/now.md` and `~/.agentview/briefs/`, can quote you. agentview
+  never writes `now.md`, but makes it readable by you only whenever it reads it.
 - **A Codex agent's output** can quote its task and files. That of its latest run is kept in
   `~/.agentview/codex/`, readable by you only, until the agent is closed; that of a launch that failed
   stays there until you delete it.

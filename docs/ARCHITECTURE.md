@@ -58,6 +58,7 @@ flowchart LR
 | `managed.py` | One small record per spawned agent, and the lifecycle lock. |
 | `history.py` | The history of spawn, land, send and close, and `agentview log`. |
 | `manager.py` | The `agentview manager` launcher. |
+| `notes.py` | agentmanager's notes, and [the two hooks](#agentmanagers-hooks) that show them. |
 | `AGENTMANAGER.md`, `GITMANAGER.md` | The instructions of agentmanager, and of the agents that `land` starts. |
 | `errors.py`, `paths.py` | Exit codes; paths and making other programs' text safe. |
 
@@ -551,6 +552,33 @@ one before. Writers take an operating-system lock for up to a second; without it
 with a single write, but do not rotate. Any failure is ignored: the history is never evidence for
 close. `agentview log` skips lines that are not valid entries and counts them; with `--json` it prints
 `{schema_version, since, events[], skipped_lines}`.
+
+## agentmanager's hooks
+
+`agentview manager` starts Claude Code with `--settings` and inline JSON, so its hooks last as long as the
+session and no settings file changes. A `claude --bg` or `codex exec` that agentmanager causes is a command
+of its own, without that option, and nothing about the hooks is in the environment.
+
+| Event | Prints |
+|---|---|
+| `SessionStart` (`startup`, `resume`, `compact`) | "Reconcile before acting; these notes may be stale." and `~/.agentview/now.md`, which Claude Code adds to the context. Nothing if the file is missing or blank. |
+| `PreCompact` | What the summary has to keep, which Claude Code adds to its instructions for the compaction. |
+
+Both run `python -I notes.py`, in Claude Code's exec form: no shell, and in isolated mode, so that no module
+in agentmanager's working directory or `PYTHONPATH` is loaded. The file therefore imports only the standard
+library, and takes some 30 ms. Claude Code gives it 5 seconds, and goes on without a hook that fails.
+
+The notes are opened like a transcript: a regular file, never through a link, never waiting for a pipe. If they
+are over 6 KiB, not UTF-8 or cannot be opened, one line names the reason, the briefs, the snapshot, `agentview
+log` and the pull requests, and none of the content is shown: half a list of promises would look like all of
+it. The hook exits with 0 whatever happens. A mode other than 0600 is corrected; agentview never writes the
+content.
+
+Claude Code takes one opening prompt. Without open work, or without `--continue`, it is `/color red`. With open
+work, `--continue` uses it to make agentmanager go on. A resumed conversation keeps its colour (seen in
+v2.1.358), so only a new one that goes on is without it, and `agentview manager` says so. If the last
+conversation is still open, the new one leaves the open work to it. A Windows batch file cannot be given
+JSON safely, so there agentmanager starts without the hooks, and `agentview manager` says that too.
 
 ## Terminal safety
 

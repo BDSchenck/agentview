@@ -6,6 +6,8 @@ import io
 import json
 import os
 import subprocess
+import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -101,7 +103,7 @@ def test_launch_runs_claude_with_brief(
         def __init__(self, command, env=None):
             seen.append(command)
             assert env is not None and manager.ASK_PERMISSIONS_ENV not in env
-            brief = Path(command[-2])
+            brief = Path(command[5])
             assert brief.read_text(encoding="utf-8").startswith("# agentmanager")
 
         def wait(self):
@@ -119,6 +121,7 @@ def test_launch_runs_claude_with_brief(
         "--dangerously-skip-permissions",
         "--append-system-prompt-file",
     ]
+    assert seen[0][6:] == ["--settings", manager.hook_settings(sys.executable), "/color red"]
     assert "agentview --watch" in capsys.readouterr().out
 
 
@@ -191,6 +194,9 @@ def test_brief_documents_the_managed_workflow() -> None:
     assert "--model NAME" in brief and "--effort LEVEL" in brief
     for taught in ("--agent codex", "--no-sandbox", "agentview wait NAME", "agentview send NAME"):
         assert taught in brief
+    for taught in ("agentview wait NAME --repo PATH --timeout 2h", "codex login", "/clear"):
+        assert taught in brief
+    assert "`~/.agentview/now.md`" in brief and "~/.agentview/briefs/DATE-NAME.md" in brief
     assert "agentview land NAME --repo PATH --brief-file FILE --weight WEIGHT --json" in brief
     assert len(brief.splitlines()) < 240  # it is part of every request agentmanager makes
     assert "Do not invent one" not in brief  # it used to say that there is no messaging
@@ -240,6 +246,9 @@ def test_the_permission_choice_travels_from_the_manager_to_the_worker(
     monkeypatch.setattr(command_line, "spawn", spawn)
     command_line.main("spawn", ["api", "--repo", ".", "--base", "main", "--task", "x"])
     assert ("--dangerously-skip-permissions" in commands[0]) is not ask
+    # agentmanager's hooks are its own: neither the environment nor the command passes them on.
+    assert "--settings" not in commands[0]
+    assert given == {"PATH": "x", **({manager.ASK_PERMISSIONS_ENV: "1"} if ask else {})}
 
 
 def _conversation(
@@ -339,6 +348,76 @@ def test_continue_never_opens_a_conversation_twice(
     env = {"CLAUDE_CONFIG_DIR": str(home)}
     assert manager.launch(**args, env=env, cwd=cwd, continue_last=True) == 0
     assert ("--resume" in seen[0]) is not already_open
+
+
+def _launched(
+    monkeypatch: pytest.MonkeyPatch, cwd: Path, home: Path, claude: str = "claude", **options: bool
+) -> list[str]:
+    """The command that ``agentview manager`` starts Claude Code with."""
+    seen: list[list[str]] = []
+
+    def popen(command, env):  # type: ignore[no-untyped-def]
+        seen.append(command)
+        return _Exits(0)
+
+    monkeypatch.setattr(manager.shutil, "which", lambda name: claude)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    env = {"CLAUDE_CONFIG_DIR": str(home)}
+    manager.launch(
+        roots=[], interval=1.0, include_all=False, no_split=True, env=env, cwd=cwd, **options
+    )
+    return seen[0]
+
+
+@pytest.mark.parametrize(
+    ("written", "goes_on"),
+    [(None, False), (b"", False), (b" \n\n", False), (b"- land api\n", True), (b"\xff", True)],
+)
+def test_continue_goes_on_with_open_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, written, goes_on: bool
+) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    _conversation(home, cwd, "wanted", 0, "agentmanager")
+    if written is not None:
+        notes_path.write_bytes(written)
+    command = _launched(monkeypatch, cwd, home, continue_last=True)
+    assert command[command.index("--resume") + 1] == "wanted"
+    assert command[-1] == (manager.CARRY_ON if goes_on else "/color red")
+    assert _launched(monkeypatch, cwd, home)[-1] == "/color red"  # nobody asked it to go on
+
+
+def test_a_new_conversation_that_goes_on_says_that_it_has_no_colour(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, capsys
+) -> None:
+    """Claude Code keeps the colour of a conversation that it resumes, and takes one prompt."""
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    notes_path.write_text("- land api\n", encoding="utf-8")
+    command = _launched(monkeypatch, cwd, home, continue_last=True)
+    assert "--resume" not in command and command[-1] == manager.CARRY_ON
+    assert "/color red" in capsys.readouterr().out
+    _conversation(home, cwd, "wanted", 0, "agentmanager")
+    assert "--resume" in _launched(monkeypatch, cwd, home, continue_last=True)
+    assert "/color red" not in capsys.readouterr().out
+
+
+def test_open_work_is_left_to_the_conversation_that_is_already_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path
+) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    _conversation(home, cwd, "wanted", 0, "agentmanager")
+    notes_path.write_text("- land api\n", encoding="utf-8")
+    monkeypatch.setattr(manager, "is_open", lambda home, session: True)
+    command = _launched(monkeypatch, cwd, home, continue_last=True)
+    assert "--resume" not in command and command[-1] == "/color red"
+
+
+def test_a_batch_file_starts_without_the_hooks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setattr(manager.resources, "as_file", lambda brief: nullcontext(Path("C:/x.md")))
+    command = _launched(monkeypatch, tmp_path, tmp_path, claude="C:/npm/claude.cmd")
+    assert "--settings" not in command and not manager.batch_file_unsafe(command)
+    assert "without its hooks" in capsys.readouterr().out
 
 
 def test_batch_files_never_get_interpretable_arguments() -> None:

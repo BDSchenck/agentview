@@ -3,7 +3,8 @@
 The readout opens in a split pane when the terminal supports it (tmux, or Windows Terminal),
 and Claude Code runs in the current pane with ``AGENTMANAGER.md`` appended to its system prompt.
 agentmanager runs with permissions bypassed, like the agents it spawns, unless
-``--ask-permissions`` is given.
+``--ask-permissions`` is given. Two hooks, given to this one session on its command line, show it its
+notes and say what a compaction has to keep (see ``notes.py``).
 Every process is started from an argument list; nothing goes through a shell. The one
 exception is Windows itself: it runs a ``.cmd`` wrapper (as npm installs ``claude``) through
 ``cmd.exe``, so such a command is refused if any part of it is something cmd.exe would interpret.
@@ -12,6 +13,7 @@ exception is Windows itself: it runs a ``.cmd`` wrapper (as npm installs ``claud
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -23,6 +25,7 @@ from importlib import resources
 from pathlib import Path
 from typing import BinaryIO
 
+from agentview import notes
 from agentview.cli import parse_interval
 from agentview.colors import MANAGER_COLOR
 from agentview.errors import EXIT_UNAVAILABLE
@@ -44,6 +47,7 @@ from agentview.sources.transcripts import (
 )
 
 _POWERSHELL_PLAIN = re.compile(r"[A-Za-z0-9_\-./:\\=]+")
+CARRY_ON = "Reconcile the open work in ~/.agentview/now.md with the tools, and go on with what is authorised."
 
 
 def view_command(
@@ -167,6 +171,20 @@ def is_open(home: Path, session_id: str) -> bool:
     return any(r.session_id == session_id and r.liveness != "dead" for r in records)
 
 
+def hook_settings(python: str) -> str:
+    """agentmanager's hooks, as JSON for ``--settings``: for one session, and in no settings file.
+    Claude Code starts them without a shell, and goes on without one that fails or takes too long."""
+
+    def hook(event: str) -> list[dict[str, object]]:
+        arguments = ["-I", notes.__file__, event]
+        return [{"type": "command", "command": python, "args": arguments, "timeout": 5}]
+
+    start = {"matcher": "startup|resume|compact", "hooks": hook("start")}
+    return json.dumps(
+        {"hooks": {"SessionStart": [start], "PreCompact": [{"hooks": hook("compact")}]}}
+    )
+
+
 def claude_command(
     claude: str,
     brief: Path,
@@ -174,10 +192,13 @@ def claude_command(
     ask_permissions: bool = False,
     resume: str | None = None,
     remote_control: str | None = None,
+    settings: str | None = None,
+    carry_on: bool = False,
 ) -> list[str]:
-    """The foreground agentmanager session. Its opening prompt is ``/color``, which Claude Code
-    runs locally, without a model request. ``remote_control`` is the name to show on other
-    devices; an empty string leaves the name to Claude Code."""
+    """The foreground agentmanager session. There is room for one opening prompt: ``/color``, which
+    Claude Code runs locally, without a model request, or with ``carry_on`` the one that makes it go
+    on with its open work. ``remote_control`` is the name to show on other devices; an empty string
+    leaves the name to Claude Code."""
     command = [claude, "-n", MANAGER_NAME]
     if resume is not None:
         command += ["--resume", resume]
@@ -187,7 +208,10 @@ def claude_command(
         )
     if not ask_permissions:
         command.append("--dangerously-skip-permissions")
-    return [*command, "--append-system-prompt-file", str(brief), f"/color {MANAGER_COLOR}"]
+    command += ["--append-system-prompt-file", str(brief)]
+    if settings is not None:
+        command += ["--settings", settings]
+    return [*command, CARRY_ON if carry_on else f"/color {MANAGER_COLOR}"]
 
 
 def display_command(command: Sequence[str], *, windows: bool | None = None) -> str:
@@ -225,13 +249,19 @@ def launch(
         return EXIT_UNAVAILABLE
 
     resume = None
+    carry_on = False
     if continue_last:
         home = claude_home(env)
         resume = last_conversation(home, cwd)
         if resume is not None and is_open(home, resume):
             print("The last agentmanager conversation is already open; starting a new one.")
-            resume = None
+            resume = None  # and the open work is that one's: two would start it twice
+        else:
+            carry_on = notes.has_open_work()
 
+    # A batch file cannot be given JSON safely: cmd.exe interprets its quotes.
+    settings = hook_settings(sys.executable)
+    hooked = not batch_file_unsafe([claude, settings])
     brief = resources.files("agentview").joinpath("AGENTMANAGER.md")
     with resources.as_file(brief) as brief_path:
         command = claude_command(
@@ -240,6 +270,8 @@ def launch(
             ask_permissions=ask_permissions,
             resume=resume,
             remote_control=remote_control,
+            settings=settings if hooked else None,
+            carry_on=carry_on,
         )
         if batch_file_unsafe(command):
             print(
@@ -251,6 +283,10 @@ def launch(
             return EXIT_UNAVAILABLE
         _open_view(roots, interval, include_all, no_split, env, cwd)
         print("Continuing agentmanager here." if resume else "Starting agentmanager here.")
+        if carry_on and resume is None:  # Claude Code keeps the colour only of a resumed session
+            print(f"It goes on with its open work first; /color {MANAGER_COLOR} makes it red.")
+        if not hooked:
+            print("It starts without its hooks, which a Windows batch file cannot be given.")
         try:
             process = subprocess.Popen(command, env=manager_environment(env, ask_permissions))
         except OSError:
