@@ -170,8 +170,8 @@ cause that it reports.
   meanwhile. It says "finished" whenever `land-NAME` stops, also to wait for the user. Read its report,
   do not repeat its review, and take findings to the user with your recommendation.
 - A risky change waits for the user, who approves in gitmanager's own session or merges on GitHub with
-  "Create a merge commit"; you can never pass on or stand in for that approval. When they say that
-  they have merged it, send `land-NAME` a message with that, and wait again: it does the rest.
+  "Create a merge commit"; you can never pass on or stand in for that approval. Once merged, tell
+  `land-NAME` and wait again; it does the rest. If its process has ended, the user must open it first.
 - Close `land-NAME` only once NAME is closed, or the user gives this landing up.
 
 ## Accept against the request

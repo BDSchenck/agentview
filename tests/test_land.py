@@ -351,13 +351,13 @@ class Order:
         """Section 1."""
         self.run("git fetch origin")
         self.run("git checkout --detach BRANCH")
+        self.run("git merge origin/BASE")
         if self.works("git fetch origin BRANCH"):
             added = "git log --no-merges --format=%H origin/BRANCH --not BRANCH origin/BASE"
             builders = self.run("git log -g --format=%H BRANCH").split()
             if set(self.run(added).split()) - set(builders):
                 raise Stop("not the builder's")
-            self.run("git merge origin/BRANCH")
-        self.run("git merge origin/BASE")
+            self.run("git merge -s ours origin/BRANCH")
         self.values["COMMIT"] = self.run("git rev-parse HEAD")
         return self.values["COMMIT"]
 
@@ -506,6 +506,26 @@ def test_a_second_landing_builds_on_what_the_first_one_pushed(order: Order) -> N
     order.push()  # refused as non-fast-forward if the first one's merge were not in it
     git(order.own, "merge-base", "--is-ancestor", first, "HEAD")
     assert order.merge() and order.finish() == ("", "0")
+
+
+@pytest.mark.parametrize("how", ["amended", "taken back"])
+def test_what_the_builder_took_out_does_not_come_back(order: Order, how: str) -> None:
+    rig = order.rig
+    commit_file(rig.worker, "health.py", "OK = 200\nDEBUG = True\n", "Debug health")
+    first = order.look()
+    order.push()
+    if how == "amended":
+        (rig.worker / "health.py").write_text("OK = 200\nREADY = True\n")
+        git(rig.worker, "commit", "-q", "-a", "--amend", "-m", "Health, without debugging")
+    else:
+        git(rig.worker, "reset", "-q", "--hard", "HEAD~1")
+    order.someone_pushes()
+    order.look()
+    assert "DEBUG" not in order.run("git diff origin/BASE COMMIT")
+    order.push()  # without force, since the first one is part of it
+    git(order.own, "merge-base", "--is-ancestor", first, "HEAD")
+    assert order.merge() and order.finish() == ("", "0")
+    assert "DEBUG" not in (rig.repo / "health.py").read_text()
 
 
 def test_a_commit_that_is_not_the_builders_stops_it(order: Order) -> None:

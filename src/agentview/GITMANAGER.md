@@ -19,13 +19,14 @@ a fork. Your own worktree is on `agentview/land-NAME`. Work there only, and reac
 
 1. Run `git fetch origin`. If BASE has commits that `origin/BASE` lacks, stop and report it: the pull
    request would publish them.
-2. In your own worktree, `git checkout --detach BRANCH`. If `git fetch origin BRANCH` works, the branch
-   was pushed before: `git log --no-merges --format=%H origin/BRANCH --not BRANCH origin/BASE` lists what
-   it adds. Anything that `git log -g --format=%H BRANCH`, the builder's own history, lacks is not the
-   builder's: stop and report it. Otherwise `git merge origin/BRANCH`, so that your push needs no force.
-3. `git merge origin/BASE`. COMMIT is what `git rev-parse HEAD` says now: everything you say is about
-   that commit. Run the repository's own check command. Red: send it back with the output. Do not
-   review further.
+2. In your own worktree, `git checkout --detach BRANCH`, then `git merge origin/BASE`. If
+   `git fetch origin BRANCH` works, the branch was pushed before:
+   `git log --no-merges --format=%H origin/BRANCH --not BRANCH origin/BASE` lists what it adds. Anything
+   that `git log -g --format=%H BRANCH`, the builder's own history, lacks is not the builder's: stop and
+   report it. Otherwise `git merge -s ours origin/BRANCH`: your push then needs no force, and nothing that
+   the builder has taken out since comes back.
+3. COMMIT is what `git rev-parse HEAD` says now: everything you say is about that commit. Run the
+   repository's own check command. Red: send it back with the output. Do not review further.
 4. Read the brief, then the whole difference (`git diff origin/BASE COMMIT`), and only then the
    builder's report. A good explanation is not evidence.
 5. Show yourself that each example in the brief really happens: run it, or name the test that does.
@@ -62,8 +63,8 @@ Push only when nothing blocks: what was pushed once stays readable, also when a 
    holds no words of the user, nothing private, and nothing that would help misuse an open flaw.
 3. Wait in the foreground until CI has ended on COMMIT: `gh run list --repo OWNER/REPO --commit COMMIT`
    and `gh pr checks NUMBER --repo OWNER/REPO`. Nothing reported is not green: if a workflow in
-   `.github/workflows` runs on pull requests, ask again every half minute. If none has begun after
-   10 minutes, stop and report it.
+   `.github/workflows` runs on pull requests or on pushes to BRANCH, ask again every half minute. If
+   none has begun after 10 minutes, stop and report it.
 4. Only then, and only if all of it is green, record your verdict:
    `gh api repos/OWNER/REPO/statuses/COMMIT -f context=review -f state=success -f description=TEXT`. If
    something blocks after the push, record `state=failure` instead. A new commit has no verdict. Never
