@@ -84,6 +84,11 @@ trusts. Run `claude` once in the repository and accept the trust prompt; worktre
 beside it are then trusted too. Spawn needs a Claude Code with background agents
 (`claude --bg`; tested with v2.1.332) and the `claude` command on `PATH`.
 
+`agentview manager --continue` reopens the last agentmanager conversation held in the current
+directory, or starts a new one if there is none or it is still open. `--remote-control [NAME]`
+connects the session to Claude Code's Remote Control, so you can reach it from your phone or
+claude.ai/code. Together they suit a machine that starts agentmanager by itself.
+
 In other terminals, `agentview manager` prints the command to run the readout in a second
 window.
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -252,3 +254,63 @@ def test_the_permission_choice_travels_from_the_manager_to_the_worker(
     monkeypatch.setattr(lifecycle, "spawn", spawn)
     lifecycle.main("spawn", ["api", "--repo", ".", "--base", "main", "--task", "x"])
     assert ("--dangerously-skip-permissions" in commands[0]) is not ask
+
+
+def _conversation(
+    home: Path, cwd: Path, session: str, age: int, *names: str, answered: bool = True
+) -> None:
+    folder = home / "projects" / manager.project_slug(str(cwd))
+    folder.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, str]] = [{"type": "agent-name", "agentName": n} for n in names]
+    if answered:
+        records.append({"type": "assistant"})
+    path = folder / f"{session}.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    os.utime(path, (1_800_000_000 - age, 1_800_000_000 - age))
+
+
+def test_last_conversation_is_the_newest_answered_agentmanager(tmp_path: Path) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    assert manager.last_conversation(home, cwd) is None
+    _conversation(home, cwd, "older", 50, "agentmanager")
+    _conversation(home, cwd, "wanted", 40, "agentmanager")
+    _conversation(home, cwd, "renamed", 30, "agentmanager", "something-else")
+    _conversation(home, cwd, "worker", 20, "api")
+    _conversation(home, cwd, "blank", 10, "agentmanager", answered=False)
+    _conversation(home, tmp_path / "elsewhere", "other", 0, "agentmanager")
+    assert manager.last_conversation(home, cwd) == "wanted"
+
+
+def test_claude_command_resumes_and_connects() -> None:
+    command = manager.claude_command("claude", Path("/b"), resume="abc", remote_control="home pc")
+    assert command[3:6] == ["--resume", "abc", "--remote-control=home pc"]
+    assert command[-1] == "/color red"
+    unnamed = manager.claude_command("claude", Path("/b"), remote_control="")
+    assert "--remote-control" in unnamed and "--resume" not in unnamed
+
+
+@pytest.mark.parametrize("already_open", [False, True])
+def test_continue_never_opens_a_conversation_twice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, already_open: bool
+) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    _conversation(home, cwd, "wanted", 0, "agentmanager")
+    if already_open:
+        (home / "sessions").mkdir()
+        entry = {"pid": os.getpid(), "sessionId": "wanted", "cwd": str(cwd)}
+        (home / "sessions" / f"{os.getpid()}.json").write_text(json.dumps(entry), encoding="utf-8")
+    monkeypatch.setattr(manager.shutil, "which", lambda name: "claude")
+    seen: list[list[str]] = []
+
+    class FakeProcess:
+        def __init__(self, command, env=None):
+            seen.append(command)
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", FakeProcess)
+    args = {"roots": [], "interval": 1.0, "include_all": False, "no_split": True}
+    env = {"CLAUDE_CONFIG_DIR": str(home)}
+    assert manager.launch(**args, env=env, cwd=cwd, continue_last=True) == 0
+    assert ("--resume" in seen[0]) is not already_open

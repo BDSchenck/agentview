@@ -24,7 +24,9 @@ from pathlib import Path
 
 from agentview.cli import parse_interval
 from agentview.colors import MANAGER_COLOR
-from agentview.paths import sanitize_display
+from agentview.paths import claude_home, project_slug, sanitize_display
+from agentview.sources.sessions import SESSION_ID, SessionReader
+from agentview.sources.transcripts import TAIL_WINDOWS, iter_tail_records
 
 EXIT_UNAVAILABLE = 3
 EXIT_INTERRUPTED = 130
@@ -84,10 +86,58 @@ def manager_environment(env: Mapping[str, str], ask_permissions: bool) -> dict[s
     return result
 
 
-def claude_command(claude: str, brief: Path, *, ask_permissions: bool = False) -> list[str]:
+def last_conversation(home: Path, cwd: Path) -> str | None:
+    """The session id of the newest agentmanager conversation held in ``cwd``.
+
+    A session that never got an answer has nothing to continue, so it is passed over.
+    """
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for path in (home / "projects" / project_slug(str(cwd))).glob("*.jsonl"):
+            if SESSION_ID.fullmatch(path.stem) and path.is_file():
+                candidates.append((path.stat().st_mtime, path))
+    except OSError:
+        return None
+    for _, path in sorted(candidates, reverse=True):
+        name, answered = None, False
+        try:
+            records, _complete = iter_tail_records(path, TAIL_WINDOWS[-1])
+        except OSError:
+            continue
+        for _, record in records:
+            if record.get("type") == "agent-name":
+                name = record.get("agentName")
+            elif record.get("type") == "assistant":
+                answered = True
+        if name == SESSION_NAME and answered:
+            return path.stem
+    return None
+
+
+def is_open(home: Path, session_id: str) -> bool:
+    """True when a running Claude Code process may have this conversation open."""
+    records, _notices = SessionReader(home).read_all()
+    return any(r.session_id == session_id and r.liveness != "dead" for r in records)
+
+
+def claude_command(
+    claude: str,
+    brief: Path,
+    *,
+    ask_permissions: bool = False,
+    resume: str | None = None,
+    remote_control: str | None = None,
+) -> list[str]:
     """The foreground agentmanager session. Its opening prompt is ``/color``, which Claude Code
-    runs locally, without a model request."""
+    runs locally, without a model request. ``remote_control`` is the name to show on other
+    devices; an empty string leaves the name to Claude Code."""
     command = [claude, "-n", SESSION_NAME]
+    if resume is not None:
+        command += ["--resume", resume]
+    if remote_control is not None:
+        command.append(
+            f"--remote-control={remote_control}" if remote_control else "--remote-control"
+        )
     if not ask_permissions:
         command.append("--dangerously-skip-permissions")
     return [*command, "--append-system-prompt-file", str(brief), f"/color {MANAGER_COLOR}"]
@@ -122,6 +172,8 @@ def launch(
     env: Mapping[str, str],
     cwd: Path,
     ask_permissions: bool = False,
+    continue_last: bool = False,
+    remote_control: str | None = None,
 ) -> int:
     claude = shutil.which("claude")
     if claude is None:
@@ -132,9 +184,23 @@ def launch(
         )
         return EXIT_UNAVAILABLE
 
+    resume = None
+    if continue_last:
+        home = claude_home(env)
+        resume = last_conversation(home, cwd)
+        if resume is not None and is_open(home, resume):
+            print("The last agentmanager conversation is already open; starting a new one.")
+            resume = None
+
     brief = resources.files("agentview").joinpath("AGENTMANAGER.md")
     with resources.as_file(brief) as brief_path:
-        command = claude_command(claude, brief_path, ask_permissions=ask_permissions)
+        command = claude_command(
+            claude,
+            brief_path,
+            ask_permissions=ask_permissions,
+            resume=resume,
+            remote_control=remote_control,
+        )
         if batch_file_unsafe(command):
             print(
                 f"agentview manager: {sanitize_display(claude)} is a batch file, and its path or the path to the "
@@ -144,7 +210,7 @@ def launch(
             )
             return EXIT_UNAVAILABLE
         _open_view(roots, interval, include_all, no_split, env, cwd)
-        print("Starting agentmanager here.")
+        print("Continuing agentmanager here." if resume else "Starting agentmanager here.")
         try:
             process = subprocess.Popen(command, env=manager_environment(env, ask_permissions))
         except OSError:
@@ -223,6 +289,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not open a pane; just print how to run the readout",
     )
     parser.add_argument(
+        "--continue",
+        dest="continue_last",
+        action="store_true",
+        help="reopen this directory's last agentmanager conversation, if there is one",
+    )
+    parser.add_argument(
+        "--remote-control",
+        nargs="?",
+        const="",
+        metavar="NAME",
+        help="connect the session to Claude Code's Remote Control, under NAME if given",
+    )
+    parser.add_argument(
         "--ask-permissions",
         action="store_true",
         help="keep Claude Code's permission prompts (default: bypassed)",
@@ -243,4 +322,6 @@ def main(argv: list[str]) -> int:
         env=os.environ,
         cwd=cwd,
         ask_permissions=args.ask_permissions,
+        continue_last=args.continue_last,
+        remote_control=args.remote_control,
     )

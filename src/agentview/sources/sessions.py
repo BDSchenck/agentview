@@ -81,6 +81,22 @@ if sys.platform == "win32":  # the ctypes Windows API only exists there
             kernel32.CloseHandle(handle)
 
 
+def pid_reused(pid: int, recorded_start: Any) -> bool:
+    """True when ``pid`` now belongs to a different process than the one that was recorded.
+
+    After a power cut, session files are left behind and low pids are soon handed out again.
+    Claude Code records its start time as Linux reports it, so there the two can be compared.
+    """
+    if sys.platform != "linux" or not isinstance(recorded_start, str):
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        started = stat.rpartition(")")[2].split()[19]  # the name before ")" may hold spaces
+    except (OSError, IndexError):
+        return False
+    return recorded_start.isdigit() and started.isdigit() and recorded_start != started
+
+
 def ms_to_datetime(value: Any) -> datetime | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -123,7 +139,7 @@ def parse_registry_entry(data: Any, liveness: Callable[[int], Liveness]) -> Sess
         updated_at=ms_to_datetime(data.get("updatedAt")),
         status_updated_at=ms_to_datetime(data.get("statusUpdatedAt")),
         version=optional_str(data.get("version")),
-        liveness=liveness(pid),
+        liveness="dead" if pid_reused(pid, data.get("procStart")) else liveness(pid),
         # A background job's id is the start of its session id; any other value is not trusted
         # (opening a session by it could open the wrong one).
         job_id=job_id

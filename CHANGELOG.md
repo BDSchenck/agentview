@@ -15,6 +15,10 @@
   `unmerged` and `merged` to worktrees. `pid` is `null` for an agent whose process has ended.
 - `agentview spawn` takes `--model` and `--effort` and passes them to Claude Code. The JSON result
   includes them when given.
+- `agentview manager --continue` reopens the directory's last agentmanager conversation, and
+  `--remote-control [NAME]` connects it to Claude Code's Remote Control.
+- On Linux, a session file left behind by a crash or power cut is no longer taken for a running
+  session when its process id has been reused.
 - `agentview close` no longer fails when an agent's process ends just before it is stopped.
 - agentmanager is now told to message its agents through Claude Code's own tools, check finished
   work before reporting it, and hold dependent work until what it needs is merged.

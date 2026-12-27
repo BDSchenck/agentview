@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from agentview.sources.sessions import SessionReader, parse_registry_entry, pid_liveness
 from conftest import NOW, ms, write_session
 
@@ -77,3 +79,17 @@ def test_exited_process_is_dead() -> None:
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
     assert pid_liveness(proc.pid) == "dead"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="start times are compared on Linux only")
+def test_a_reused_pid_is_not_the_old_session() -> None:
+    stat = Path("/proc/self/stat").read_text(encoding="utf-8")
+    started = stat.rpartition(")")[2].split()[19]
+    entry = {"pid": os.getpid(), "sessionId": "s", "cwd": "/w"}
+    for recorded, expected in (
+        (started, "alive"),
+        (str(int(started) + 1), "dead"),
+        (None, "alive"),
+    ):
+        record = parse_registry_entry({**entry, "procStart": recorded}, pid_liveness)
+        assert record is not None and record.liveness == expected
