@@ -24,6 +24,9 @@
   time it began to wait is not known.
 - `--json` adds `job_state`, `outcome`, `outcome_text`, `task` and `result` to agents, and
   `unmerged` and `merged` to worktrees. `pid` is `null` for an agent whose process has ended.
+- OpenAI Codex CLI sessions are listed too: every running one, and `codex exec` runs whose worktree
+  still exists, with their status, activity, subagents and outcome. `--json` adds `provider`
+  (`claude` or `codex`) to agents.
 - `agentview spawn` takes `--model` and `--effort` and passes them to Claude Code. The JSON result
   includes them when given.
 - `agentview manager --continue` reopens the directory's last agentmanager conversation, and

@@ -22,7 +22,9 @@ python -m venv .venv
   background-agent output changes, update the fake from a real run in a throwaway, trusted
   repository, never from a real transcript or `claude agents` listing.
 - The control path must stay unforced: no process signals, `--force`, `-D`, `reset`, `clean`
-  or Claude Code discard flags. The lifecycle tests check this.
+  or Claude Code discard flags. The lifecycle tests check this. The one exception is
+  `agentview.codex.stop`: Codex has no stop command, so it sends SIGTERM, only to a process whose pid
+  and start time both match those saved at launch.
 - If the README animation should change, regenerate it with `python scripts/record_demo.py`.
 - Note user-visible changes in `CHANGELOG.md`.
 

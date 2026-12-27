@@ -139,6 +139,37 @@ Summaries are cached until the file's size or mtime changes.
   calls don't vanish the moment it ends. Claude Code marks every record in a subagent's own
   file `isSidechain`; those records are read there, but skipped inside a parent transcript.
 
+## Codex sessions
+
+`sources/codex.py` reads OpenAI Codex CLI sessions from
+`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl` (`~/.codex` by default). The first record
+says what the session is, and a bounded tail says what it is doing; after that only appended lines are
+read. The format is undocumented (this follows Codex 0.180): unknown records are skipped, a file whose
+first record is not understood is left out with a notice, and one that does not say where its last
+turn stands has status `unknown`.
+
+| Last turn | Process | State | `job_state` of a `codex exec` run |
+|---|---|---|---|
+| not ended | running | working | `working` |
+| not ended | gone | died | `failed` |
+| not ended | cannot be told | unknown | `null` |
+| ended | any | finished, failed or stopped | `done`, `failed` or `stopped` |
+
+A process is running when it holds the lock on `thread-writer-locks/<id>.lock`. A killed one leaves the
+file behind, so its existence proves nothing, and taking the lock to test it could make Codex fail;
+agentview looks for it in Linux's `/proc/locks` instead. Elsewhere it cannot be told. Codex does not
+record that it waits for an approval, so such a conversation reads as working.
+
+Listed are all running sessions, and `codex exec` runs written to in the last 7 days whose folder is in
+a linked worktree that still exists. Subagents have files of their own and are shown under the session
+that started them. Codex's tokens and tool calls are not part of TODAY.
+
+`codex.py` runs `codex exec` detached, with its output in a private folder under
+`~/.agentview/codex/`. Its default permission profile lets commands write the worktree, the temporary
+folders and the parts of the repository's Git folder that a commit needs, with network access. It is a
+guard against accidents, not a wall: commands can still read the user's files and reach local services.
+No command uses it yet.
+
 ## TODAY
 
 Totals need the whole day, not a tail, so `UsageLedger` reads each transcript forward and saves
@@ -223,8 +254,8 @@ other targets are sanitised and shortened for display, and a shell command's lea
 Snapshot  schema_version, generated_at, demo, agents[], activity[], repos[], today, notices[]
 Agent     id, pid (null once its process has ended), name, color, kind, liveness, status, status_text, status_since, waiting_for,
           cwd, repo_id, worktree_id, latest_prompt, latest_prompt_at, last_activity_at,
-          started_at, subagents[], context_tokens, job_id, job_state, outcome, outcome_text,
-          task, result, quiet_since
+          started_at, subagents[], context_tokens, provider, job_id, job_state, outcome,
+          outcome_text, task, result, quiet_since
 Subagent  id, parent_session_id, name, description, agent_type, spawn_depth, cwd, worktree_id,
           status_text, last_activity_at
 Activity  id, session_id, subagent_id, timestamp, agent_name, agent_color, tool, target,
@@ -236,7 +267,7 @@ Worktree  id, repo_id, path, label, branch, head_sha, is_main, is_bare, is_detac
 Today     local_date, agents, tool_calls, tokens_in, tokens_out
 ```
 
-`status` is one of `busy`, `idle`, `waiting`, `unknown` or `dead`. For background agents,
+`provider` is `claude` or `codex`. `status` is one of `busy`, `idle`, `waiting`, `unknown` or `dead`. For background agents,
 `job_state` is Claude Code's own `working`, `blocked`, `done`, `failed` or `stopped`; `outcome` is
 `working`, `needs_you`, `failed`, `stopped` or one of those [above](#background-agents), and
 `outcome_text` says it in words. `result` is set only when the agent is not working. An ended agent

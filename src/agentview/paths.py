@@ -1,4 +1,4 @@
-"""Path helpers: where Claude Code keeps its files, path comparison, and display sanitising."""
+"""Path helpers: where Claude Code and Codex keep their files, path comparison, and display sanitising."""
 
 from __future__ import annotations
 
@@ -19,6 +19,15 @@ def claude_home(env: Mapping[str, str] | None = None, home: Path | None = None) 
     if configured:
         return Path(configured).expanduser().absolute()
     return (home or Path.home()) / ".claude"
+
+
+def codex_home(env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
+    """Return Codex's directory: ``$CODEX_HOME`` or ``~/.codex``."""
+    env = os.environ if env is None else env
+    configured = env.get("CODEX_HOME", "").strip()
+    if configured:
+        return Path(configured).expanduser().absolute()
+    return (home or Path.home()) / ".codex"
 
 
 def configured_roots(

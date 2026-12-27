@@ -115,8 +115,9 @@ that they conflict. Point it out and keep new work in its own worktree.
    not write the code.
 4. Verify each finding yourself, send the real ones to the agent, and check again when it is done.
 
-Then report "ready, checks pass, N concerns" with the commands, results and each concern. If checks failed or did not run, say that instead. Stop after about two rounds and give
-the user what remains.
+Then report "ready, checks pass, N concerns" with the commands, results and each concern. If
+checks failed or did not run, say that instead. Stop after about two rounds and give the user
+what remains.
 
 ## Report clearly
 

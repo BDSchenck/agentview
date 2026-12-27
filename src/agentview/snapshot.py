@@ -11,7 +11,7 @@ import os
 import posixpath
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone, tzinfo
 from pathlib import Path
@@ -38,6 +38,7 @@ from agentview.model import (
     attention,
 )
 from agentview.paths import is_dir, is_within, normalize_path, sanitize_display
+from agentview.sources.codex import CodexReader, CodexSession, subagent_running
 from agentview.sources.git import GitReader, RepoState, in_linked_worktree
 from agentview.sources.jobs import BackgroundJob, JobReader
 from agentview.sources.sessions import SessionReader, pid_liveness, without_shared_jobs
@@ -144,9 +145,12 @@ class SnapshotBuilder:
         local_tz: tzinfo | None = None,
         git: GitReader | None = None,
         jobs: JobReader | None = None,
+        codex: CodexReader | None = None,
+        codex_names: Callable[[], Mapping[str, str]] = dict,
     ) -> None:
         """``jobs`` reads Claude Code's own list of background agents. Without it, only sessions
-        in the registry are shown, and without outcomes."""
+        in the registry are shown, and without outcomes. ``codex`` reads Codex sessions; those
+        in ``codex_names`` (session id -> name) are always listed, under that name."""
         self.roots = tuple(roots)
         self.include_all = include_all
         self.local_tz = local_tz
@@ -154,6 +158,8 @@ class SnapshotBuilder:
         self.transcripts = TranscriptReader(claude_home)
         self.git = git or GitReader()
         self.jobs = jobs
+        self.codex = codex
+        self.codex_names = codex_names
         self.usage = UsageLedger(local_tz=local_tz)
         self._topology: frozenset[tuple[str, str]] | None = None
         self._today_scan: tuple[float, date, dict[Path, str]] | None = None
@@ -186,12 +192,25 @@ class SnapshotBuilder:
         unknown = sum(1 for r in visible if r.liveness == "unknown")
         if unknown:
             notes.append(f"could not check whether {unknown} session(s) are still running")
+        codex_names = self.codex_names()
+        codex, codex_children, codex_notes = self._codex(now, codex_names)
+        notes.extend(codex_notes)
+        visible += [s.record(codex_names.get(sid)) for sid, s in codex.items()]
 
         summaries: dict[str, TranscriptSummary] = {}
         # Every subagent written to recently, as (subagent, summary, running). Running ones are
         # listed under their agent; finished ones still contribute their tool calls to ACTIVITY.
         recent: dict[str, list[tuple[Subagent, TranscriptSummary, bool]]] = {}
         for record in visible:
+            if record.provider == "codex":
+                sid = record.session_id
+                summaries[sid] = codex[sid].summary
+                recent[sid] = [
+                    (s.subagent(sid), s.summary, subagent_running(s, now))
+                    for s in codex_children
+                    if s.meta.root_id == sid
+                ]
+                continue
             path = self.transcripts.locate(record)
             summaries[record.session_id] = self.transcripts.summarize(path)
             alive = record.liveness != "dead"
@@ -252,6 +271,10 @@ class SnapshotBuilder:
             background = record.kind == "bg"
             job = jobs.get(record.session_id) if background else None
             state = job.state if job else None
+            if record.provider == "codex":
+                state, task = codex[record.session_id].job_state, codex[record.session_id].task
+            else:
+                task = self.transcripts.first_prompt(summary.path) if background else None
             outcome = job_outcome(
                 status, state, worktrees.get(place.worktree_id) if place else None
             )
@@ -272,6 +295,7 @@ class SnapshotBuilder:
                     name=name,
                     color=color,
                     kind=record.kind,
+                    provider=record.provider,
                     liveness=record.liveness,
                     status=status,
                     status_text=_status_text(status, summary.doing),
@@ -291,7 +315,7 @@ class SnapshotBuilder:
                     job_state=state,
                     outcome=outcome,
                     outcome_text=OUTCOME_TEXT[outcome] if outcome else None,
-                    task=self.transcripts.first_prompt(summary.path) if background else None,
+                    task=task,
                     result=summary.closing_text if outcome not in (None, "working") else None,
                     quiet_since=(
                         self._last_sign(record, summary, now) if status == "busy" else None
@@ -362,6 +386,19 @@ class SnapshotBuilder:
         )
         jobs, notices = self.jobs.read(changes)
         return {job.session_id: job for job in jobs}, notices
+
+    def _codex(
+        self, now: datetime, names: Mapping[str, str]
+    ) -> tuple[dict[str, CodexSession], list[CodexSession], tuple[str, ...]]:
+        """Codex sessions by id, their recent subagents, and notices."""
+        if self.codex is None:
+            return {}, [], ()
+        sessions, notices = self.codex.read(
+            now, requested=names.keys(), include_all=self.include_all
+        )
+        children = [s for s in sessions if s.meta.kind == "subagent"]
+        others = {s.meta.thread_id: s for s in sessions if s.meta.kind != "subagent"}
+        return others, children, notices
 
     def _without_session(
         self, jobs: dict[str, BackgroundJob], shown: set[str]
