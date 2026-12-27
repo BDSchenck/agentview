@@ -307,7 +307,7 @@ class Order:
         return self._run(command)
 
     def _run(self, command: str) -> str:
-        names = r"\b(BRANCH|BASE|MAIN|NAME|COMMIT|NUMBER|OWNER/REPO)\b"
+        names = r"\b(BRANCH|BASE|MAIN|NAME|COMMIT|HASH|NUMBER|OWNER/REPO)\b"
         tool, *words = [
             re.sub(names, lambda m: self.values[m[1]], word) for word in shlex.split(command)
         ]
@@ -315,7 +315,7 @@ class Order:
             return git(self.own, *words)
         if tool == "gh":
             assert words[:3] == ["pr", "merge", "12"]
-            return self.merge_on_github(words[words.index("--match-head-commit") + 1])
+            return self.when_allowed(words[words.index("--match-head-commit") + 1])
         assert tool == "agentview"
         return str(commands.main(words[0], words[1:]))  # type: ignore[arg-type]
 
@@ -325,6 +325,17 @@ class Order:
         except subprocess.CalledProcessError:
             return False
         return True
+
+    def when_allowed(self, head: str) -> str:
+        """Auto-merge: the checks and the review are green, and the rules want it up to date."""
+        assert self.github is not None
+        git(self.github, "fetch", "-q", "origin")
+        if git(self.github, "merge-base", "origin/main", head) == git(
+            self.github, "rev-parse", "origin/main"
+        ):
+            self.merge_on_github(head)
+            self.merged = True
+        return ""
 
     def merge_on_github(self, head: str, how: str = "--no-ff") -> str:
         """The pull request's merge button."""
@@ -347,16 +358,26 @@ class Order:
         git(self.github, "checkout", "-q", "main")
         return commit
 
-    def look(self) -> str:
-        """Section 1."""
+    def look(self, handed: str | None = None) -> str:
+        """Section 1, for the commit that was handed over: the builder's newest, unless given."""
+        handed = handed or git(self.rig.worker, "rev-parse", "HEAD")
         self.run("git fetch origin")
+        url = self.run("git remote get-url origin")
+        if self.run("git remote get-url --push --all origin") != url:
+            raise Stop("pushes go elsewhere")
         self.run("git checkout --detach BRANCH")
+        if self.run("git rev-parse HEAD") != handed:
+            raise Stop("the builder has gone on")
         self.run("git merge origin/BASE")
         if self.works("git fetch origin BRANCH"):
-            added = "git log --no-merges --format=%H origin/BRANCH --not BRANCH origin/BASE"
-            builders = self.run("git log -g --format=%H BRANCH").split()
-            if set(self.run(added).split()) - set(builders):
-                raise Stop("not the builder's")
+            known = self.run("git log -g --format=%H BRANCH").split()
+            known += self.run("git log -g --format=%H HEAD").split()
+            for commit in self.run(
+                "git log --format=%H origin/BRANCH --not BRANCH origin/BASE"
+            ).split():
+                self.values["HASH"] = commit
+                if commit not in known and self.run("git show --remerge-diff --format= HASH"):
+                    raise Stop("not the builder's")
             self.run("git merge -s ours origin/BRANCH")
         self.values["COMMIT"] = self.run("git rev-parse HEAD")
         return self.values["COMMIT"]
@@ -371,19 +392,17 @@ class Order:
             raise Stop("the main checkout is not on the base, or not clean")
 
     def merge(self) -> bool:
-        """Section 5, before the merge. False: the base has moved."""
-        self.check_main()
-        self.run("git fetch origin")
-        if not self.works("git merge-base --is-ancestor origin/BASE COMMIT"):
-            return False
-        self.run("gh pr merge NUMBER --repo OWNER/REPO --merge --match-head-commit COMMIT")
-        return True
+        """Section 5: GitHub merges once it may. False: it does not, since the base has moved."""
+        self.merged = False
+        self.run("gh pr merge NUMBER --repo OWNER/REPO --auto --merge --match-head-commit COMMIT")
+        return self.merged
 
     def finish(self) -> tuple[str, str]:
         """Section 5, after it. What the base holds that was not tested, and how close ended."""
         self.run("git fetch origin")
         self.check_main()
-        self.run("git -C MAIN merge --ff-only origin/BASE")
+        if not self.works("git -C MAIN merge --ff-only --no-overwrite-ignore origin/BASE"):
+            raise Stop("the main checkout cannot follow")
         untested = self.run("git diff COMMIT BASE")
         if untested:
             self.run("git checkout --detach BASE")
@@ -444,7 +463,6 @@ def test_the_whole_order_with_a_pull_request(order: Order, base_moved: bool) -> 
     assert order.merge()
     assert order.finish() == ("", "0")
     assert not rig.worker.exists() and rig.fake.jobs.keys() == {"00000002"}
-    order.run("git push origin --delete BRANCH")
 
     # Its own worktree is still detached: close keeps it, until it does what section 6 says.
     rig.fake.set_status("00000002", "idle")
@@ -554,9 +572,7 @@ def test_the_main_checkout_is_left_alone_unless_it_is_on_the_base(
     else:
         (repo / "notes.txt").write_text("x")
     before = git(repo, "rev-parse", "HEAD")
-    with pytest.raises(Stop, match="main checkout"):
-        order.merge()
-    order.merge_on_github(order.values["COMMIT"])  # by the user, meanwhile
+    assert order.merge()  # on GitHub, which does not touch the main checkout
     with pytest.raises(Stop, match="main checkout"):
         order.finish()
     assert git(repo, "rev-parse", "HEAD") == before
@@ -565,6 +581,52 @@ def test_the_main_checkout_is_left_alone_unless_it_is_on_the_base(
     else:
         (repo / "notes.txt").unlink()
     assert order.finish() == ("", "0")
+
+
+def test_a_local_file_that_git_ignores_is_not_overwritten(order: Order) -> None:
+    rig = order.rig
+    commit_file(rig.worker, ".gitignore", "data/\n", "Ignore data")
+    (rig.worker / "data").mkdir()
+    (rig.worker / "data/sample").write_text("the builder's\n")
+    git(rig.worker, "add", "-f", "data/sample")
+    git(rig.worker, "commit", "-q", "-m", "Add a sample")
+    git(rig.repo, "config", "core.excludesFile", str(rig.worker / ".gitignore"))
+    (rig.repo / "data").mkdir()
+    (rig.repo / "data/sample").write_text("the only copy\n")
+    order.look()
+    order.push()
+    assert order.merge()
+    with pytest.raises(Stop, match="cannot follow"):
+        order.finish()
+    assert (rig.repo / "data/sample").read_text() == "the only copy\n" and rig.worker.is_dir()
+
+
+def test_only_the_commit_that_was_handed_over_is_judged(order: Order) -> None:
+    handed = git(order.rig.worker, "rev-parse", "HEAD")
+    commit_file(order.rig.worker, "more.py", "x\n", "One more thing")
+    with pytest.raises(Stop, match="gone on"):
+        order.look(handed)
+
+
+def test_a_push_address_of_its_own_stops_it(order: Order, tmp_path: Path) -> None:
+    git(order.rig.repo, "remote", "set-url", "--push", "origin", str(tmp_path / "elsewhere.git"))
+    with pytest.raises(Stop, match="pushes go elsewhere"):
+        order.look()
+
+
+def test_what_only_a_merge_holds_is_not_dropped(order: Order) -> None:
+    """Someone resolved something in a merge on GitHub: `-s ours` would lose it silently."""
+    order.look()
+    order.push()
+    order.someone_pushes()
+    github = order.github
+    assert github is not None
+    git(github, "checkout", "-q", "-B", "agentview/api", "origin/agentview/api")
+    git(github, "merge", "-q", "--no-commit", "--no-ff", "origin/main")
+    commit_file(github, "resolved.py", "x\n", "Merge main")
+    git(github, "push", "-q", "origin", "agentview/api")
+    with pytest.raises(Stop, match="not the builder's"):
+        order.look()
 
 
 def test_a_base_that_moves_before_the_merge_is_tested_first(order: Order) -> None:
@@ -632,7 +694,11 @@ def test_the_whole_order_without_github(cli_rig: Rig) -> None:
     order._run("git merge BASE")
     order.values["COMMIT"] = order.run("git rev-parse HEAD")
     order.check_main()
-    order.run("git -C MAIN merge --no-ff COMMIT")
+    commit_file(rig.repo, "late.md", "x\n", "And more, meanwhile")  # so it is not what was tested
+    assert not order.works("git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT")
+    order._run("git merge BASE")
+    order.values["COMMIT"] = order.run("git rev-parse HEAD")
+    order.run("git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT")
     assert order.run("git diff COMMIT BASE") == ""
     assert order.run("agentview close NAME --repo MAIN --merged-into BASE --json") == "0"
     order.leave()
@@ -657,11 +723,11 @@ def test_every_command_in_the_instructions_is_complete() -> None:
     found += re.findall(r"^ {4,}((?:gh|agentview) .+)$", INSTRUCTIONS, re.MULTILINE)
     gh = [command for command in found if command.startswith("gh ")]
     ours = [shlex.split(command)[1:] for command in found if command.startswith("agentview ")]
-    assert len(gh) >= 6 and {words[0] for words in ours} == {"send", "wait", "close"}
+    assert len(gh) >= 5 and {words[0] for words in ours} == {"send", "wait", "close"}
     for command in gh:
         assert " --repo OWNER/REPO" in command or " repos/OWNER/REPO/" in command, command
     for name, *words in ours:
         if len(words) > 1:  # not just mentioned
             commands.build_parser(name).parse_args(words)  # type: ignore[arg-type]
-    for forbidden in ("--force", "branch -D", "reset --hard", "--squash", "--admin", "--auto"):
+    for forbidden in ("--force", "branch -D", "reset --hard", "--squash", "--admin", "--delete"):
         assert forbidden not in INSTRUCTIONS

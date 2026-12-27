@@ -30,7 +30,7 @@ Run `agentview --json --brief` before coordinating work or reporting on it.
 ## Turn the request into a brief
 
 A broad request is welcome; guessing silently is not. Before starting an agent, write a brief of at
-most half a page and save it to a file of its own outside the repository:
+most half a page, save it to a file of its own outside the repository, and keep it:
 
 - **Request:** the user's own words, quoted, with the date. Never replace them by your summary.
 - **Goal:** what will be different for the user, in one or two sentences.
@@ -46,8 +46,8 @@ public. Everything else is an assumption to write down. Show the user the brief 
 before building, and wait for their yes on anything risky. A tiny one needs one line and no wait.
 
 If something is truly unknown, answer it first as scratch work, in a separate lab repository: loose
-rules, no real credentials, ending in a note with question, answer, evidence and limits. Findings,
-sample data and tests may move on. The code is written again from a brief, never copied.
+rules, no real credentials, ending in a note with question, answer, evidence and limits. What proves
+useful may move on, code too, but only as a change like any other: with a brief, checks and `land`.
 
 ## Start focused agents
 
@@ -155,31 +155,31 @@ subshell, `(cd WORKTREE && ...)`. After a plain `cd` you count as working there,
 A shared-worktree warning means two or more active agents appear to be in the same worktree, not
 that they conflict. Point it out and keep new work in its own worktree.
 
+## Accept against the request, before it lands
+
+When a builder has finished, go back to the user's quoted words, not to your plan, and try each example
+in its worktree yourself. If it is not what they meant, do not land it: send it back or write a new brief.
+
 ## Land finished work through gitmanager
 
-You do not review or merge: you know the story, so you are the wrong judge. When a builder has
-finished, committed everything and says that its checks pass, start a gitmanager, new for this change:
+You do not review the code or merge: you know the story, so you are the wrong judge. Once you have
+accepted the result and everything is committed, start a gitmanager, new for this change:
 
     agentview land NAME --repo PATH --brief-file FILE --weight WEIGHT --json
 
-It starts the Claude Code agent `land-NAME`, which reviews the change, sends it back or lands it (on
-GitHub through a pull request) unless it is risky, and closes the builder. If land refuses, fix the
-cause that it reports.
+It starts the Claude Code agent `land-NAME`, which reviews the change, sends it back or has it landed,
+and closes the builder. On GitHub it opens a pull request, which GitHub merges by itself once every
+check and the review are green. If land refuses, fix the cause that it reports.
 
-- Wait with `agentview wait land-NAME`, as for a Codex agent, and send the builder no other work
-  meanwhile. It says "finished" whenever `land-NAME` stops, also to wait for the user. Read its report,
-  do not repeat its review, and take findings to the user with your recommendation.
-- A risky change waits for the user, who approves in gitmanager's own session or merges on GitHub with
-  "Create a merge commit"; you can never pass on or stand in for that approval. Once merged, tell
-  `land-NAME` and wait again; it does the rest. If its process has ended, the user must open it first.
+- Wait with `agentview wait land-NAME --repo PATH`, and send the builder no other work meanwhile. It says
+  "finished" whenever `land-NAME` stops, also to wait for the user. Read its report, do not repeat its
+  review, and take findings to the user with your recommendation.
+- A risky change waits for the user's yes: show them the examples, what could go wrong and your advice.
+  They open `land-NAME` in the readout and say it there; you can never do that for them. Then wait again.
 - Close `land-NAME` only once NAME is closed, or the user gives this landing up.
 
-## Accept against the request
-
-When it has landed, go back to the user's quoted words, not to your plan. Show each "done when"
-example working, with the command and its output. Say plainly what failed or did not run, what is
-missing or turned out differently, and which assumptions still stand. If the result is not what they
-meant, write a new brief for the difference.
+Then show the user each example with its command and output, and say what is missing, turned out
+differently or did not run, and which assumptions still stand.
 
 ## Report clearly
 

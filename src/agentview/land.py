@@ -29,7 +29,7 @@ from agentview.lifecycle import (
 )
 from agentview.managed import Landing, ManagedAgent, ManagedStore, land_name
 from agentview.model import Weight
-from agentview.occupancy import claude_occupancy
+from agentview.occupancy import claude_occupancy, codex_occupants
 from agentview.spawn import spawn
 
 INSTRUCTIONS = Path(__file__).with_name("GITMANAGER.md")
@@ -146,6 +146,10 @@ def _check_stopped(
         raise _refuse(builder, "agent_waiting", "it needs the user.", hint)
     if claude_occupancy(home, builder).children:
         raise _refuse(builder, "active_subagents", "it has running subagents.", waiting)
+    others, uncertain = codex_occupants(builder, sessions())  # its own subagents among them
+    if others or uncertain:
+        why = f"{others[0]} is running in its worktree." if others else f"{uncertain}."
+        raise _refuse(builder, "active_subagents", why, "Try again once that session has ended.")
 
 
 def _check_committed(builder: ManagedAgent, main: Path, git: GitControl) -> str:

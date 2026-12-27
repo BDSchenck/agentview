@@ -19,9 +19,8 @@ agentview is alpha software that runs locally, as you, and has no server or tele
 - `agentview spawn` and `close` create and remove worktrees and branches and start and stop
   background agents, through Claude Code's own commands and unforced Git.
 - `agentview land` starts a Claude Code agent whose instructions are to push the branch, open a pull
-  request and merge it on GitHub, as you. Only its instructions keep it from merging a risky change or
-  one that failed: if that must be certain, let the repository's rules require the checks and the
-  `review` status. Any process that can use your `gh` can set that status, so it is no proof against
+  request and turn on auto-merge on GitHub, as you. The repository's rules keep a change out whose checks
+  failed; only the agent's instructions keep a risky one waiting for your OK. Any process that can use your `gh` can set that status, so it is no proof against
   an agent that means harm.
 - With `--agent codex`, and for `agentview send`, agentview runs `codex exec` itself. Codex's sandbox
   limits its writes unless `--no-sandbox` is given; it does not limit what it reads or the network.

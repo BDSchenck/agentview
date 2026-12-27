@@ -454,13 +454,18 @@ def test_code_that_the_pull_request_does_not_hold_is_never_ready(rig: Rig) -> No
     commit_file(rig.worker, "health.py", "OK = 204\n", "Better")  # after the review
     found = landing.api().pull_request
     assert found.state == "in_review" and (found.checks, found.review) == ("passed", "passed")
-    # gitmanager merges the builder's branch into what it pushed: this holds it again.
-    own = rig.repo.parent / "harbor-land-api"
-    git(own, "checkout", "-q", "--detach", landing.github.head)
-    commit_file(own, "docs.md", "x\n", "Something else")
-    git(own, "merge", "-q", "--no-edit", "agentview/api")
+    # gitmanager takes the branch as it is now, and merges the base and what it had pushed into it.
+    own, pushed = rig.repo.parent / "harbor-land-api", landing.github.head
+    commit_file(rig.repo, "docs.md", "x\n", "Something else")
+    git(own, "checkout", "-q", "--detach", "agentview/api")
+    git(own, "merge", "-q", "--no-edit", "main")
+    git(own, "merge", "-q", "--no-edit", "-s", "ours", pushed)
     landing.github.head = git(own, "rev-parse", "HEAD")
     landing.says(*GREEN)
+    assert landing.api().pull_request.state == "needs_your_ok"
+    git(rig.worker, "reset", "-q", "--hard", "HEAD~1")  # the builder takes "Better" back
+    assert landing.api().pull_request.state == "in_review"
+    git(rig.worker, "reset", "-q", "--hard", "HEAD@{1}")
     assert landing.api().pull_request.state == "needs_your_ok"
     landing.github.head = commit_id(1)  # pushed from elsewhere, and never fetched
     landing.says(*GREEN)
@@ -491,7 +496,9 @@ def test_checks_that_have_not_begun_are_not_taken_for_passed(rig: Rig, weight: s
     assert landing.api().pull_request.state == "in_review"
     landing.says(OK, check("QUEUED", ""))
     assert landing.api().pull_request.state == "checks_running"
-    landing.says(OK, check())
+    landing.says(OK, check(conclusion="SKIPPED"))  # nothing was tested
+    assert landing.api().pull_request.state == "in_review"
+    landing.says(OK, check(), check(name="docs", conclusion="SKIPPED"))
     ready = "needs_your_ok" if weight == "risky" else "ready_to_merge"
     assert landing.api().pull_request.state == ready
 
@@ -504,7 +511,7 @@ def test_a_repository_without_workflows_has_no_checks_to_wait_for(rig: Rig) -> N
 
 def test_what_git_cannot_say_is_not_taken_for_good() -> None:
     fake = FakeGitHub(on={commit_id(1): [OK]})
-    for silent in ("merge-base", "ls-tree"):
+    for silent in ("merge-base", "rev-list", "ls-tree"):
 
         def git_says(cwd: Path, command: str, *args: str, silent: str = silent) -> bytes | None:
             return None if command == silent else b""

@@ -36,8 +36,9 @@
 ### Landing finished work
 
 - `agentview land NAME --brief-file FILE --weight tiny|normal|risky` starts a new Claude Code agent,
-  `land-NAME`, that reviews another agent's finished work against the brief and takes it through a pull
-  request on GitHub. A risky change is merged only with your OK. It needs `gh`, signed in.
+  `land-NAME`, that reviews another agent's finished work against the brief and opens a pull request,
+  which GitHub merges by itself once the review and all checks are green. A risky change also needs your
+  OK. It needs `gh`, signed in, and rules on GitHub that require the checks and the review.
 - The row of the agent that built it shows where the pull request stands: `in review`, `checks running`,
   `checks failed`, `changes requested`, `ready to merge` or `needs your OK`, which the header counts as
   needing you. `--json` has the same in `pull_request`.

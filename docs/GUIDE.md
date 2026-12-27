@@ -148,24 +148,26 @@ agentview land api --repo . --brief-file ~/api-brief.md --weight normal
 
 hands the finished work of the agent `api` to a new Claude Code agent, `land-api`, in a worktree of its
 own. It has not seen the work being built. Its [instructions](../src/agentview/GITMANAGER.md) are to
-review the change against the brief, run the repository's checks, open a pull request, send the
-builder what is wrong, and in the end merge, update your main checkout and close the builder. Then
+review the change against the brief, run the repository's checks, send the builder what is wrong, open a
+pull request, and once GitHub has merged it, update your main checkout and close the builder. Then
 `agentview close land-api --repo . --merged-into main` removes it too.
 
 - **The brief** is what you asked for and what shows that it is done, at most 8 KiB. Keep it outside
   the repository, where it would count as an uncommitted file. agentview keeps a copy that only you can
   read until `land-api` is closed.
 - **The weight** is what a mistake would cost: `tiny`, `normal` or `risky`. A risky change waits for
-  your OK, given in `land-api`'s session, or for you to merge it on GitHub with "Create a merge commit"
-  (after a squash or rebase, `close` refuses, because the agent's own commits are not in `main`). Then
-  tell `land-api`, which does the rest. Keep it open until `api` is closed.
+  your OK: open `land-api` and say yes. Keep it open until `api` is closed. If you would rather merge it
+  on GitHub yourself, choose "Create a merge commit" and tell `land-api` (after a squash or rebase, `close`
+  refuses, because the agent's own commits are not in `main`).
 - **Land refuses** when the builder is still at work or needs you, has uncommitted work or nothing to
   merge, is being landed already, or when the brief is missing or empty.
 - **You need** the [`gh`](https://cli.github.com) command, signed in. Everything happens in `origin`'s
-  repository, also when that is a fork. The agent acts as you there. Whether
-  GitHub itself insists on the review is up to the repository's rules: the verdict is the commit status
-  `review`, which a rule can require. Without such rules, the agent's instructions are all that holds it
-  back. agentview neither sets rules nor merges anything itself.
+  repository, also when that is a fork. The agent acts as you there.
+- **GitHub is the gate.** The agent records its verdict as the commit status `review` and turns on
+  auto-merge. So the base branch needs a rule that requires your checks and `review`, on a branch that is
+  up to date, and the repository must allow auto-merge. With workflows but no such rule, the agent stops
+  and says so. Without workflows or rules, or without GitHub, it moves your main checkout forward to
+  exactly the commit it tested, and pushes that if there is an `origin`. agentview sets no rules itself.
 
 While `land-api` exists, the row of `api` shows what GitHub says about the newest commit of its pull
 request, read once a minute:

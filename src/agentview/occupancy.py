@@ -40,7 +40,7 @@ def occupancy(home: Path, record: ManagedAgent, reader: CodexReader) -> Occupanc
     """Who is in the worktree: sessions of Claude Code and of Codex. Whatever cannot be read is
     reported as ``uncertain``: silence is never taken for absence."""
     found = claude_occupancy(home, record)
-    others, uncertain = _codex_occupants(record, reader)
+    others, uncertain = codex_occupants(record, reader)
     return replace(found, others=(*found.others, *others), uncertain=found.uncertain or uncertain)
 
 
@@ -100,7 +100,7 @@ def claude_occupancy(home: Path, record: ManagedAgent) -> Occupancy:
     )
 
 
-def _codex_occupants(record: ManagedAgent, reader: CodexReader) -> tuple[list[str], str | None]:
+def codex_occupants(record: ManagedAgent, reader: CodexReader) -> tuple[list[str], str | None]:
     """The other Codex sessions running in the worktree, and why there may be more, if so."""
     others, uncertain = [], None
     for session in reader.occupants(datetime.now(timezone.utc)):

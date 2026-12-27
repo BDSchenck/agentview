@@ -261,14 +261,14 @@ anybody can give its branch the same name.
 
 | `state` | The first that applies |
 |---|---|
-| `in_review` | the pull request's head does not contain the tip of the builder's branch, or Git here cannot tell |
+| `in_review` | the pull request's head is not the tip of the builder's branch with nothing but merges on top, or Git here cannot tell |
 | `changes_requested` | the commit status `review` failed |
 | `checks_failed` | any other status or check run failed, was cancelled or timed out |
 | `checks_running` | any has not ended, or ended in a way this version does not know |
 | `needs_your_ok`, `ready_to_merge` | `review` succeeded, a check has passed, `mergeStateStatus` is `CLEAN` or `HAS_HOOKS`, and the builder is neither at work nor has uncommitted work; the first for a risky change |
 | `in_review` | anything else |
 
-Of several runs of a check, by workflow and name, only the newest counts. GitHub lists the statuses of
+Of several runs of a check, by workflow and name, only the newest counts, and a skipped one does not. GitHub lists the statuses of
 the pull request's head commit only, so a verdict on an earlier commit is gone after a push. When `review`
 is the only status, the checks may not have begun: that is ready only if the head commit has nothing in
 `.github/workflows`. A repository whose workflows never run on pull requests therefore stays `in_review`.
@@ -419,7 +419,7 @@ everything above applies. First it requires that
 - the brief is not empty (and like a task at most 8 KiB of UTF-8);
 - the builder has a record, is not a land agent, and there is no agent `land-NAME` yet;
 - it has stopped working and does not need the user, by the same reading as `wait`, and has no
-  unfinished subagents. One that failed or was stopped can be landed: the review judges what is there;
+  unfinished subagents, nor any other Codex session in its worktree. One that failed or was stopped can be landed: the review judges what is there;
 - its worktree is on its branch and holds nothing uncommitted, including files whose changes
   `git status` hides, and the branch has a commit that the base does not have.
 
@@ -429,7 +429,9 @@ base and main checkout. The instructions are a file to read because `claude --he
 deleted with it. The record has one more key, `landing{builder, weight}`.
 
 agentview does no more than that. It records no verdict and merges nothing: the review is a commit status
-on GitHub, set by the agent. Its instructions fit what close checks: it works on a detached checkout in
+on GitHub, set by the agent, and GitHub merges (auto-merge) when its rules are met. A main checkout only
+moves by `--ff-only --no-overwrite-ignore`: a real merge would replace ignored files in its way without a
+word, whatever that option says. The instructions fit what close checks: it works on a detached checkout in
 its own worktree, so the builder can be closed meanwhile, and returns to its own branch before it stops,
 since close refuses a worktree that is on anything else. `tests/test_land.py` runs those commands, as
 they stand in `GITMANAGER.md`, against real repositories.

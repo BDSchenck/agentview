@@ -94,8 +94,8 @@ agentview close api --repo . --merged-into main
 ```
 
 **Land gets a second pair of eyes.** It starts a new Claude Code agent, `land-api`, that did not write
-the code. That agent reviews the change against your brief and takes it through a pull request on
-GitHub; a risky change waits for your OK. The readout shows `checks running`, `changes requested` or
+the code. That agent reviews the change against your brief and opens a pull request, which GitHub merges
+by itself once the review and every check are green; a risky change waits for your OK. The readout shows `checks running`, `changes requested` or
 `needs your OK` beside the agent that built it ([details](docs/GUIDE.md#land)).
 
 **Close refuses rather than lose work.** It checks that the agent is idle, that nobody else is in

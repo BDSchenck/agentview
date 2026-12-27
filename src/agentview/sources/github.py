@@ -36,7 +36,7 @@ MAX_ANSWER_BYTES = 4 * 1024 * 1024
 REVIEW = "review"  # the commit status in which a land agent records its verdict
 FIELDS = "number,url,headRefOid,isCrossRepository,mergeStateStatus,statusCheckRollup"
 # As gh's own `pr checks` sorts them; whatever is in neither has not ended.
-_PASSED = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
+_PASSED = frozenset({"SUCCESS", "NEUTRAL"})
 _FAILED = frozenset({"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"})
 _COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _HOST = r"([A-Za-z0-9][\w.-]+)"
@@ -201,10 +201,9 @@ def _pull_request(
         if not _COMMIT.fullmatch(commit):
             continue
         checks, review = _verdicts(row.get("statusCheckRollup"))
-        tip = f"refs/heads/{change.branch}"
         state: PullState
-        if git(change.repo, "merge-base", "--is-ancestor", tip, commit) is None:
-            state = "in_review"  # the builder has committed since: the rest is about older code
+        if not _is_the_branch(change, commit, git):
+            state = "in_review"  # the builder has gone on since: the rest is about older code
         elif review == "failed":
             state = "changes_requested"
         elif checks == "failed":
@@ -228,6 +227,16 @@ def _has_no_workflows(change: Change, commit: str, git: Git) -> bool:
     return git(change.repo, "ls-tree", "--name-only", commit, ".github/workflows/") == b""
 
 
+def _is_the_branch(change: Change, commit: str, git: Git) -> bool:
+    """Whether the pull request holds the builder's branch as it is now, with nothing but merges on
+    top. A commit of its own there is one that the builder has taken back."""
+    tip = f"refs/heads/{change.branch}"
+    if git(change.repo, "merge-base", "--is-ancestor", tip, commit) is None:
+        return False
+    span = f"{tip}..{commit}"
+    return git(change.repo, "rev-list", "--first-parent", "--no-merges", "-n1", span) == b""
+
+
 def _verdicts(
     rollup: Any,
 ) -> tuple[Literal["running", "failed", "passed"] | None, Literal["failed", "passed"] | None]:
@@ -238,7 +247,7 @@ def _verdicts(
     for entry in _newest(rollup if isinstance(rollup, list) else []):
         result = _result(entry) if isinstance(entry, dict) else "running"
         if isinstance(entry, dict) and entry.get("context") == REVIEW:  # check runs have a "name"
-            review = result if result != "running" else None
+            review = result if result in ("failed", "passed") else None
         else:
             results.add(result)
     for checks in ("failed", "running", "passed"):
@@ -266,10 +275,12 @@ def _newest(rollup: Sequence[Any]) -> list[Any]:
     return [*kept, *runs.values()]
 
 
-def _result(entry: dict[str, Any]) -> Literal["running", "failed", "passed"]:
+def _result(entry: dict[str, Any]) -> Literal["running", "failed", "passed", "skipped"]:
     """Of a commit status, which has a ``state``, or of a check run, whose ``conclusion`` counts
-    once it is completed."""
+    once it is completed. A skipped one does not count at all: it has tested nothing."""
     word = entry.get("state")
     if word is None and entry.get("status") == "COMPLETED":
         word = entry.get("conclusion")
+    if word == "SKIPPED":
+        return "skipped"
     return "failed" if word in _FAILED else "passed" if word in _PASSED else "running"
