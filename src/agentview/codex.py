@@ -32,15 +32,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agentview.claude import ClaudeError, claude_environment, model_problem, task_problem
-from agentview.manager import batch_file_unsafe
-from agentview.paths import codex_home, exists, normalize_path
+from agentview.paths import batch_file_unsafe, codex_home, exists, normalize_path
 from agentview.sources.codex import (
     NOT_SIGNED_IN,
-    THREAD_ID,
     USAGE_LIMIT,
     WriterLocks,
     failure_reason,
 )
+from agentview.sources.sessions import UUID
 
 EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # Error codes that mean no run was left behind. ``launch_unconfirmed`` is not one of them.
@@ -260,7 +259,7 @@ def read_progress(events: Path) -> _Progress:
         kind, item = event.get("type"), event.get("item")
         if kind == "thread.started" and thread_id is None:
             value = event.get("thread_id")
-            thread_id = value if isinstance(value, str) and THREAD_ID.fullmatch(value) else None
+            thread_id = value if isinstance(value, str) and UUID.fullmatch(value) else None
         elif kind == "turn.failed":
             error = event.get("error")
             message = error.get("message") if isinstance(error, dict) else None
@@ -324,7 +323,7 @@ class CodexClient:
         permissions: Permissions = "worktree",
     ) -> CodexRun:
         """Give an idle session its next message. The permissions are applied afresh."""
-        if not THREAD_ID.fullmatch(thread_id):
+        if not UUID.fullmatch(thread_id):
             raise CodexError(2, "invalid_session", "that is not a Codex session id")
         if WriterLocks(codex_home(self.env)).state(thread_id)[0] == "alive":
             raise CodexError(

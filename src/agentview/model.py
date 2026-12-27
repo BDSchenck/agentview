@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 SCHEMA_VERSION = 1
+MANAGER_NAME = "agentmanager"  # whose name puts it first on screen, and grants nothing
 
 AgentColor = Literal["red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan"]
 Liveness = Literal["alive", "dead", "unknown"]
@@ -260,12 +261,17 @@ def attention(agent: Agent) -> Attention:
 # --------------------------------------------------------------------------- serialisation
 
 
+def utc_stamp(when: datetime) -> str:
+    """RFC 3339 in UTC, with milliseconds."""
+    utc = when.astimezone(timezone.utc)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
+
+
 def _to_json(value: Any) -> Any:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: _to_json(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, datetime):
-        utc = value.astimezone(timezone.utc)
-        return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
+        return utc_stamp(value)
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, Path):

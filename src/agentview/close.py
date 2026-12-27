@@ -28,10 +28,12 @@ from agentview.lifecycle import (
     refuse,
     wrap,
 )
-from agentview.managed import SESSION_ID, ManagedAgent, ManagedStore, RecordError, valid_name
+from agentview.managed import ManagedAgent, ManagedStore, RecordError, valid_name
+from agentview.model import MANAGER_NAME
 from agentview.occupancy import codex_occupants, native_job, registry_occupancy
 from agentview.paths import exists, normalize_path
 from agentview.sources.codex import CodexReader
+from agentview.sources.sessions import UUID
 
 # Regenerable caches that tests and builds leave behind. ``git worktree remove`` deletes ignored
 # files; these may go with it, anything else ignored makes close refuse.
@@ -104,9 +106,9 @@ def _close(
     sessions: CodexSessions,
     runs: Path,
 ) -> None:
-    if selector == "agentmanager":
+    if selector == MANAGER_NAME:
         raise refuse("manager_target", "Refusing to close agentmanager: it cannot close itself.")
-    if not (valid_name(selector) or SESSION_ID.fullmatch(selector)):
+    if not (valid_name(selector) or UUID.fullmatch(selector)):
         raise LifecycleError(
             EXIT_INVALID, "invalid_selector", "Give an agent's exact name or full session id."
         )

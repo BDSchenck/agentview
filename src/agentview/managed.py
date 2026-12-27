@@ -23,18 +23,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agentview.model import Provider
+from agentview.model import MANAGER_NAME, Provider
 from agentview.paths import is_file, normalize_path
+from agentview.sources.sessions import JOB_ID, UUID
 
 SCHEMA_VERSION = 1
 MAX_RECORD_BYTES = 16 * 1024
 LOCK_WAIT = 120.0  # how long a spawn or close waits for another one to finish
 LOCK_POLL = 0.25
 NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
-SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-JOB_ID = re.compile(r"[0-9a-f]{8}")
 RESERVED_NAMES = frozenset(
-    {"agentmanager", "con", "prn", "aux", "nul"}
+    {MANAGER_NAME, "con", "prn", "aux", "nul"}
     | {f"com{i}" for i in range(1, 10)}
     | {f"lpt{i}" for i in range(1, 10)}
 )
@@ -298,7 +297,7 @@ def _check(record: ManagedAgent) -> None:
     if (record.session_id is None) != (record.job_id is None):
         raise ValueError("session and job ids are set together")
     if record.session_id is not None and record.job_id is not None:
-        if not SESSION_ID.fullmatch(record.session_id) or not JOB_ID.fullmatch(record.job_id):
+        if not UUID.fullmatch(record.session_id) or not JOB_ID.fullmatch(record.job_id):
             raise ValueError("malformed session or job id")
         if record.session_id[:8] != record.job_id:
             raise ValueError("job id must prefix the session id")
@@ -310,7 +309,7 @@ def _check_codex(record: ManagedAgent, run: CodexProcess) -> None:
         raise ValueError("not a Codex agent's record")
     if any(value is None for value in started) and any(value is not None for value in started):
         raise ValueError("a run's session, pid and folder are set together")
-    if record.session_id is not None and not SESSION_ID.fullmatch(record.session_id):
+    if record.session_id is not None and not UUID.fullmatch(record.session_id):
         raise ValueError("malformed session id")
     if run.pid is not None and (type(run.pid) is not int or run.pid <= 0):
         raise ValueError("malformed pid")

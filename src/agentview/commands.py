@@ -35,7 +35,6 @@ from agentview.lifecycle import (
     wrap,
 )
 from agentview.managed import (
-    SESSION_ID,
     ManagedStore,
     RecordError,
     managed_directory,
@@ -43,6 +42,7 @@ from agentview.managed import (
     worker_branch,
 )
 from agentview.paths import claude_home, exists, sanitize_display
+from agentview.sources.sessions import UUID
 from agentview.spawn import spawn
 
 
@@ -146,7 +146,7 @@ def remember(outcome: Outcome, selector: str, repo: Path) -> None:
         agent = outcome.agent
         name = agent.name if agent else selector if valid_name(selector) else None
         session_id = agent.session_id if agent else None
-        if session_id is None and SESSION_ID.fullmatch(selector):
+        if session_id is None and UUID.fullmatch(selector):
             session_id = selector
         where = outcome.repo or (repo.absolute() if exists(repo) else None)
         event = Event(

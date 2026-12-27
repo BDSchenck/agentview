@@ -25,8 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
-from agentview.manager import batch_file_unsafe
-from agentview.paths import normalize_path, sanitize_display
+from agentview.paths import batch_file_unsafe, normalize_path, sanitize_display
+from agentview.sources.sessions import JOB_ID, UUID
 
 MAX_TASK_BYTES = 8 * 1024
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
@@ -45,7 +45,6 @@ NOT_STARTED = frozenset({"workspace_untrusted", "launch_failed"})
 
 Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
 T = TypeVar("T")
-SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class ClaudeError(Exception):
@@ -134,7 +133,7 @@ def parse_inventory(data: bytes) -> tuple[NativeAgent, ...]:
         pid = row.get("pid", None)
         cwd = row.get("cwd")
         valid_pid = pid is None or (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0)
-        if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{8}", job_id) or not valid_pid:
+        if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id) or not valid_pid:
             # A malformed row must never read as "stopped" or "absent": refuse to act.
             raise ClaudeError(1, "native_inventory_failed", "unexpected `claude agents` entry")
         agents.append(
@@ -330,11 +329,11 @@ class ClaudeClient:
                 and agent.cwd is not None
                 and normalize_path(agent.cwd) == normalize_path(cwd)
                 and agent.session_id is not None
-                and SESSION_ID.fullmatch(agent.session_id) is not None
+                and UUID.fullmatch(agent.session_id) is not None
                 and agent.session_id.startswith(job_id)
             )
 
-        agent = self._poll(lambda: self.find(job_id), matches)
+        agent = self.poll(lambda: self.find(job_id), matches)
         if agent is None or not matches(agent):
             raise ClaudeError(
                 1,
@@ -351,7 +350,7 @@ class ClaudeClient:
 
     def wait_stopped(self, job_id: str) -> None:
         """A stopped job stays listed without a pid; a job no longer listed is not running."""
-        agent = self._poll(lambda: self.find(job_id), lambda a: a is None or not a.running)
+        agent = self.poll(lambda: self.find(job_id), lambda a: a is None or not a.running)
         if agent is not None and agent.running:
             raise ClaudeError(1, "stop_unconfirmed", f"job {job_id} is still running")
 
@@ -365,15 +364,8 @@ class ClaudeClient:
             )
 
     def wait_removed(self, job_id: str) -> None:
-        if self._poll(lambda: self.find(job_id), lambda a: a is None) is not None:
+        if self.poll(lambda: self.find(job_id), lambda a: a is None) is not None:
             raise ClaudeError(1, "remove_session_unconfirmed", f"job {job_id} is still listed")
-
-    def _poll(
-        self,
-        fetch: Callable[[], NativeAgent | None],
-        done: Callable[[NativeAgent | None], bool],
-    ) -> NativeAgent | None:
-        return self.poll(fetch, done)
 
     def poll(self, fetch: Callable[[], T], done: Callable[[T], bool]) -> T:
         """Call ``fetch`` until ``done`` accepts its value or the confirmation deadline passes."""

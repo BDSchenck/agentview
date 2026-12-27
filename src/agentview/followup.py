@@ -37,14 +37,16 @@ from agentview.lifecycle import (
     wrap,
 )
 from agentview.managed import (
-    SESSION_ID,
     ManagedAgent,
     ManagedStore,
     RecordError,
     valid_name,
 )
 from agentview.model import AgentStatus
+from agentview.snapshot import job_outcome, session_status
 from agentview.sources.codex import CodexReader
+from agentview.sources.jobs import job_state
+from agentview.sources.sessions import UUID, SessionReader
 
 EXIT_NEEDS_USER, EXIT_STILL_WORKING = 5, 6
 WAIT_POLL = 3.0
@@ -63,7 +65,7 @@ def _find(store: ManagedStore, selector: str, common_dir: Path) -> ManagedAgent:
 
 
 def _check_selector(selector: str) -> None:
-    if not (valid_name(selector) or SESSION_ID.fullmatch(selector)):
+    if not (valid_name(selector) or UUID.fullmatch(selector)):
         raise LifecycleError(
             EXIT_INVALID, "invalid_selector", "Give an agent's exact name or full session id."
         )
@@ -188,10 +190,6 @@ def _claude_standing(
 ) -> tuple[int, str] | None:
     """The same for a Claude Code agent, which can also be waiting for the user. The registry is
     fresher; Claude Code's list, which takes longer to ask for, says how the work ended."""
-    from agentview.snapshot import job_outcome, session_status
-    from agentview.sources.jobs import job_state
-    from agentview.sources.sessions import SessionReader
-
     records, _ = SessionReader(home).read_all()
     live = {
         session_status(r)

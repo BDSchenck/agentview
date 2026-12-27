@@ -10,8 +10,17 @@ from pathlib import Path
 from agentview.claude import ClaudeClient, NativeAgent
 from agentview.lifecycle import refuse
 from agentview.managed import ManagedAgent
+from agentview.model import MANAGER_NAME
 from agentview.paths import is_within, normalize_path
+from agentview.snapshot import session_status
 from agentview.sources.codex import CodexReader
+from agentview.sources.sessions import SessionReader
+from agentview.sources.transcripts import (
+    TranscriptReader,
+    latest_cwd,
+    read_meta,
+    session_evidence,
+)
 
 CHILD_WINDOW = 24 * 3600.0  # older unfinished subagents are leftovers from a crash
 
@@ -31,10 +40,6 @@ def registry_occupancy(home: Path, record: ManagedAgent) -> Occupancy:
 
     Whatever cannot be read is reported as ``uncertain``: silence is never taken for absence.
     """
-    from agentview.snapshot import MANAGER_NAME, session_status
-    from agentview.sources.sessions import SessionReader
-    from agentview.sources.transcripts import TranscriptReader, latest_cwd, session_evidence
-
     folders, complete = TranscriptReader(home).project_folders()
     records, notices = SessionReader(home).read_all()
     doubts = [n for n in notices if n.startswith("skipped")]
@@ -105,8 +110,6 @@ def codex_occupants(record: ManagedAgent, reader: CodexReader) -> tuple[list[str
 
 def _unfinished(children: list[Path]) -> list[Path]:
     """The subagents not marked finished. The readout hides quiet ones; close must not."""
-    from agentview.sources.transcripts import read_meta
-
     cutoff = datetime.now(timezone.utc).timestamp() - CHILD_WINDOW
     unfinished = []
     for child in children:

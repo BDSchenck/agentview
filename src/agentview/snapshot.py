@@ -19,6 +19,7 @@ from pathlib import Path
 from agentview.colors import MANAGER_COLOR, agent_color, repo_color
 from agentview.model import (
     ATTENTION_ORDER,
+    MANAGER_NAME,
     QUIET_AFTER,
     SCHEMA_VERSION,
     Activity,
@@ -64,7 +65,6 @@ _OUTCOME_ORDER = {outcome: index for index, outcome in enumerate(OUTCOME_TEXT)}
 # kinds (SDK jobs and the like) are only shown with --all.
 VISIBLE_KINDS = ("interactive", "bg")
 TODAY_SCAN_SECONDS = 10.0  # how often TODAY looks for transcripts of sessions that have ended
-MANAGER_NAME = "agentmanager"  # pinned first; presentation only, never authority
 
 
 @dataclass(frozen=True)

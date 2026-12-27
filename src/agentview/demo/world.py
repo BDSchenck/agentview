@@ -27,14 +27,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
+from agentview.colors import AGENT_STYLES, agent_color
+from agentview.demo.manager_pane import Conversation, read_conversation
+from agentview.demo.timeline import timeline
+from agentview.model import MANAGER_NAME, utc_stamp
 from agentview.paths import project_slug
-from agentview.sources.git import git_environment
-
-if TYPE_CHECKING:
-    from agentview.demo.manager_pane import Conversation
-    from agentview.snapshot import SnapshotBuilder
+from agentview.snapshot import SnapshotBuilder
+from agentview.sources.git import GitReader, git_environment
+from agentview.sources.jobs import JobReader
 
 DEMO_BASE = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
 LOOP_SECONDS = 26.0
@@ -44,7 +46,6 @@ START_HOLD = 1.5
 SNAPSHOT_TIME = 6.5
 DAY = 86400.0
 GIT_TIMEOUT = 30.0
-MANAGER = "agentmanager"
 
 
 @dataclass(frozen=True)
@@ -58,14 +59,14 @@ class DemoAgent:
 
 
 AGENTS: tuple[DemoAgent, ...] = (
-    DemoAgent(MANAGER, "a6700001-0000-4000-8000-000000000001", "interactive", "harbor", "harbor", "main"),
+    DemoAgent(MANAGER_NAME, "a6700001-0000-4000-8000-000000000001", "interactive", "harbor", "harbor", "main"),
     DemoAgent("api", "a6700002-0000-4000-8000-000000000001", "bg", "harbor", "harbor-api", "agentview/api"),
     DemoAgent("ui", "a6700003-0000-4000-8000-000000000002", "bg", "harbor", "harbor-ui", "agentview/ui"),
     DemoAgent("tests", "a6700004-0000-4000-8000-000000000001", "bg", "harbor", "harbor-tests", "agentview/tests"),
     DemoAgent("docs", "a6700005-0000-4000-8000-000000000001", "bg", "orbit", "orbit-docs", "agentview/docs"),
 )  # fmt: skip
 _BY_KEY = {a.key: a for a in AGENTS}
-_CONTEXT_START = {MANAGER: 46_000, "api": 31_000, "ui": 14_000, "tests": 9_000, "docs": 52_000}
+_CONTEXT_START = {MANAGER_NAME: 46_000, "api": 31_000, "ui": 14_000, "tests": 9_000, "docs": 52_000}
 
 HARBOR_FILES = {
     ".gitignore": "__pycache__/\n*.py[cod]\n",
@@ -187,8 +188,6 @@ class DemoWorld:
         self.close()
 
     def build(self) -> None:
-        from agentview.demo.timeline import timeline
-
         self.root = Path(tempfile.mkdtemp(prefix="agentview-demo-", dir=self._parent_dir)).resolve()
         try:
             (self.claude_home / "sessions").mkdir(parents=True)
@@ -242,7 +241,7 @@ class DemoWorld:
 
     def manager_conversation(self) -> Conversation:
         """agentmanager's session, for the left pane of the side-by-side demo."""
-        return self._conversation(MANAGER)
+        return self._conversation(MANAGER_NAME)
 
     def attached_conversation(self) -> Conversation | None:
         """The background agent the user has opened from the readout (``claude attach``), shown
@@ -259,11 +258,7 @@ class DemoWorld:
         self._selected = key
 
     def _conversation(self, key: str) -> Conversation:
-        from agentview.demo.manager_pane import read_conversation
-
-        folder = "harbor" if key == MANAGER else _BY_KEY[key].worktree
-        from agentview.colors import AGENT_STYLES, agent_color
-
+        folder = "harbor" if key == MANAGER_NAME else _BY_KEY[key].worktree
         names = tuple((a.key, AGENT_STYLES[agent_color(a.session_id)]) for a in AGENTS)
         conversation = read_conversation(
             self.transcript(key),
@@ -299,10 +294,6 @@ class DemoWorld:
 
     def snapshot_builder(self, *, include_all: bool = False) -> SnapshotBuilder:
         """A builder that reads this world exactly as agentview reads a live machine."""
-        from agentview.snapshot import SnapshotBuilder
-        from agentview.sources.git import GitReader
-        from agentview.sources.jobs import JobReader
-
         return SnapshotBuilder(
             claude_home=self.claude_home,
             roots=self.roots,
@@ -477,9 +468,6 @@ class DemoWorld:
         temporary.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(temporary, target)
 
-    def _stamp(self) -> str:
-        return self.now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{self.now.microsecond // 1000:03d}Z"
-
     def _append(self, path: Path, record: dict[str, Any]) -> None:
         with path.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(record) + "\n")
@@ -492,7 +480,7 @@ class DemoWorld:
         record = {
             "type": kind,
             "uuid": f"{_BY_KEY[key].session_id[:8]}-{key}-{number:04d}",
-            "timestamp": self._stamp(),
+            "timestamp": utc_stamp(self.now),
             "sessionId": _BY_KEY[key].session_id,
             "cwd": str(self._cwd[key]),
             "isSidechain": False,
@@ -631,7 +619,7 @@ class DemoWorld:
         record = {
             "type": "assistant",
             "uuid": f"{sub}-{n:04d}",
-            "timestamp": self._stamp(),
+            "timestamp": utc_stamp(self.now),
             "cwd": str(self._cwd[key]),
             "isSidechain": True,  # Claude Code marks every record in a subagent file
             "message": {
@@ -649,7 +637,7 @@ class DemoWorld:
         path = self.subagent_dir(key) / f"agent-{sub}.jsonl"
         record = {
             "type": "assistant",
-            "timestamp": self._stamp(),
+            "timestamp": utc_stamp(self.now),
             "cwd": str(self._cwd[key]),
             "isSidechain": True,
             "message": {

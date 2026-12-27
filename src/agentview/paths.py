@@ -1,4 +1,5 @@
-"""Path helpers: where Claude Code and Codex keep their files, path comparison, and display sanitising."""
+"""Where Claude Code and Codex keep their files, comparing paths, and making text and commands from
+other programs safe to use."""
 
 from __future__ import annotations
 
@@ -115,6 +116,18 @@ def exists(path: Path) -> bool:
 def project_slug(cwd: str) -> str:
     """The folder name Claude Code uses under ``projects/`` for a working directory."""
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+# Windows runs .cmd/.bat files through cmd.exe even from an argument list, and cmd.exe still
+# interprets these characters, so arguments containing them are never passed to a batch file.
+_BATCH_UNSAFE = re.compile(r'["%!^&|<>\r\n]')
+
+
+def batch_file_unsafe(command: Sequence[str]) -> bool:
+    """True when ``command`` runs a Windows batch file and any part of it is unsafe for cmd.exe."""
+    if not command[0].lower().endswith((".cmd", ".bat")):
+        return False
+    return any(_BATCH_UNSAFE.search(part) for part in command)
 
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")

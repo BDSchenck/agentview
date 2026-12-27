@@ -23,7 +23,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, get_args
 
+from agentview.claude import claude_environment
 from agentview.model import JobState
+from agentview.paths import batch_file_unsafe
 from agentview.sources.sessions import JOB_ID, MAX_PID, SESSION_ID, ms_to_datetime, optional_str
 
 JOBS_TTL = 4.0
@@ -63,9 +65,6 @@ def find_claude() -> str | None:
 
 def fetch_jobs() -> bytes | None:
     """Run ``claude agents --json --all``; ``None`` when there is no ``claude`` on PATH."""
-    from agentview.claude import claude_environment
-    from agentview.manager import batch_file_unsafe
-
     found = find_claude()
     if found is None:
         return None

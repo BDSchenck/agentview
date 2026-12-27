@@ -31,6 +31,7 @@ from typing import Any, Literal
 from agentview.model import JobState, Liveness, SessionRecord, Subagent, ToolCall, TranscriptSummary
 from agentview.paths import sanitize_display
 from agentview.sources.git import in_linked_worktree
+from agentview.sources.sessions import UUID
 from agentview.sources.transcripts import (
     MAX_LINE_BYTES,
     MAX_PROMPT_CHARS,
@@ -63,11 +64,8 @@ DIED = "its process ended in the middle of a turn"
 NOT_SIGNED_IN = "not signed in to Codex"
 USAGE_LIMIT = "Codex usage limit reached"
 
-THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 # A reverted session's file has a second id after its own.
-_ROLLOUT = re.compile(
-    rf"rollout-[0-9T-]{{19}}-({THREAD_ID.pattern})(?:_{THREAD_ID.pattern})?\.jsonl"
-)
+_ROLLOUT = re.compile(rf"rollout-[0-9T-]{{19}}-({UUID.pattern})(?:_{UUID.pattern})?\.jsonl")
 _PATCHED = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", re.MULTILINE)
 _SHELL_CALLS = {"exec_command", "shell", "shell_command", "local_shell", "container.exec"}
 _WAIT_CALLS = {"wait", "wait_agent"}
@@ -138,7 +136,7 @@ class WriterLocks:
         except OSError:
             return set()
         ids = {n[: -len(".lock")] for n in names if n.endswith(".lock")}
-        return {i for i in ids if THREAD_ID.fullmatch(i)}
+        return {i for i in ids if UUID.fullmatch(i)}
 
     def held(self) -> set[str]:
         return {i for i in self.seen() if self.state(i)[0] == "alive"}
@@ -299,7 +297,7 @@ def parse_meta(record: Any, thread_id: str) -> CodexMeta | None:
 
 
 def _thread_id(value: Any) -> str | None:
-    return value if isinstance(value, str) and THREAD_ID.fullmatch(value) else None
+    return value if isinstance(value, str) and UUID.fullmatch(value) else None
 
 
 def _label(value: Any) -> str | None:
@@ -651,7 +649,7 @@ class CodexReader:
         if self._recent is None or clock - self._recent[0] >= SCAN_TTL:
             self._recent = (clock, self._scan(now))
         found = self._recent[1]
-        named = {i for i in requested if THREAD_ID.fullmatch(i)} | self.locks.held()
+        named = {i for i in requested if UUID.fullmatch(i)} | self.locks.held()
         missing = named - set(found)
         if any(i not in self._located for i in missing):  # probably just started
             found = self._scan(now)

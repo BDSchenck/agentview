@@ -23,6 +23,7 @@ from rich.text import Text
 from agentview.colors import AGENT_STYLES
 from agentview.model import (
     ATTENTION_ORDER,
+    MANAGER_NAME,
     QUIET_AFTER,
     Activity,
     Agent,
@@ -33,7 +34,6 @@ from agentview.model import (
     attention,
 )
 from agentview.paths import sanitize_display as _safe
-from agentview.snapshot import MANAGER_NAME
 
 WIDE = 100
 NARROW = 60

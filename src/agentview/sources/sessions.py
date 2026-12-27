@@ -22,8 +22,10 @@ from agentview.sources.transcripts import open_regular
 
 MAX_REGISTRY_BYTES = 64 * 1024
 MAX_PID = 2**31 - 1  # pid_t is a signed 32-bit integer on POSIX
-# Session ids name transcript files, so only plain file-name characters are accepted.
+# Session ids name transcript files, so only plain file-name characters are accepted. Those that
+# Claude Code and Codex really use are UUIDs.
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 JOB_ID = re.compile(r"[0-9a-f]{8}")  # the short id `claude --bg` prints and `claude stop` takes
 _LIVENESS_RANK = {"alive": 0, "unknown": 1, "dead": 2}
 

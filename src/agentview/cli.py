@@ -23,9 +23,17 @@ from rich.live import Live
 from rich.text import Text
 
 from agentview import __version__
+from agentview.codex import open_command
 from agentview.managed import ManagedStore, codex_names, managed_directory
-from agentview.model import Agent, Snapshot, snapshot_to_dict
-from agentview.paths import claude_home, codex_home, configured_roots, is_dir, sanitize_display
+from agentview.model import MANAGER_NAME, Agent, Snapshot, snapshot_to_dict
+from agentview.paths import (
+    batch_file_unsafe,
+    claude_home,
+    codex_home,
+    configured_roots,
+    is_dir,
+    sanitize_display,
+)
 from agentview.render import render_layout, render_snapshot
 from agentview.snapshot import SnapshotBuilder
 from agentview.sources.codex import CodexReader
@@ -186,9 +194,6 @@ def _readout(snapshot: Snapshot, width: int, height: int, view: View) -> Screen:
 def attach_command(agent: Agent, claude: str | None = None) -> list[str] | str:
     """``claude attach <job id>`` for a background agent, or ``codex resume <id>`` for a Codex one
     that has finished; or why its session can't be opened."""
-    from agentview.manager import batch_file_unsafe
-    from agentview.snapshot import MANAGER_NAME
-
     if agent.kind != "bg":
         if agent.name == MANAGER_NAME:
             return "agentmanager is already open in its own pane"
@@ -215,9 +220,6 @@ def attach_command(agent: Agent, claude: str | None = None) -> list[str] | str:
 
 def _resume_command(agent: Agent) -> list[str] | str:
     """Codex can open a session only once no process is writing it."""
-    from agentview.codex import open_command
-    from agentview.manager import batch_file_unsafe
-
     if agent.status == "busy":
         return f"{agent.name} is still running: a running codex exec cannot be opened"
     if agent.liveness == "alive":
