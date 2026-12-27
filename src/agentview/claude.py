@@ -2,10 +2,11 @@
 
 agentview starts and ends agents only through Claude Code's own CLI:
 
-- ``claude --bg -n NAME [--dangerously-skip-permissions] TASK`` starts one, run from its
-  worktree. It prints ``backgrounded · <job id> · <name>``.
+- ``claude --bg -n NAME [--model MODEL] [--effort LEVEL] [--dangerously-skip-permissions] TASK``
+  starts one, run from its worktree. It prints ``backgrounded · <job id> · <name>``.
 - ``claude agents --json --all`` lists sessions; a background job has an ``id``.
-- ``claude stop <job id>`` ends one. Its entry stays listed, without ``pid`` or ``status``.
+- ``claude stop <job id>`` ends one. Its entry stays listed, without ``pid`` or ``status``, as
+  it does when Claude Code ends a finished job's process itself. Stopping such a job fails.
 - ``claude rm <job id>`` drops the stopped entry from Claude Code's list.
 
 agentview never signals or kills a process itself, and never passes ``rm``'s discard or force
@@ -28,6 +29,10 @@ from agentview.manager import batch_file_unsafe
 from agentview.paths import normalize_path
 
 MAX_TASK_BYTES = 8 * 1024
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+# Aliases (opus, opus[1m]), full names and provider ids (Bedrock ARNs, Vertex's name@date). It
+# must never be read as an option, and none of these characters means anything to cmd.exe.
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}")
 LAUNCH_TIMEOUT = 60.0
 QUERY_TIMEOUT = 20.0
 CONFIRM_TIMEOUT = 15.0
@@ -83,6 +88,22 @@ def task_problem(task: str) -> str | None:
     if size > MAX_TASK_BYTES:
         return f"the task is longer than {MAX_TASK_BYTES} bytes"
     return None
+
+
+def model_problem(model: str) -> str | None:
+    """Why ``model`` cannot be passed to Claude Code, or ``None`` when it can. Only the form is
+    checked: which models exist is Claude Code's to say."""
+    if _MODEL.fullmatch(model):
+        return None
+    return (
+        "use a model alias or full name: at most 200 letters, digits and . _ : / @ [ ] -, "
+        "starting with a letter or digit"
+    )
+
+
+def effort_problem(effort: str) -> str | None:
+    """Why ``effort`` cannot be passed to Claude Code, or ``None`` when it can."""
+    return None if effort in EFFORT_LEVELS else f"use one of {', '.join(EFFORT_LEVELS)}"
 
 
 def parse_launch(output: str, name: str) -> str | None:
@@ -164,8 +185,20 @@ class ClaudeClient:
 
     # ---------------------------------------------------------------- commands
 
-    def background_command(self, name: str, task: str, *, ask_permissions: bool) -> list[str]:
+    def background_command(
+        self,
+        name: str,
+        task: str,
+        *,
+        ask_permissions: bool,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> list[str]:
         command = [self.executable, "--bg", "-n", name]
+        if model is not None:
+            command += ["--model", model]
+        if effort is not None:
+            command += ["--effort", effort]
         if not ask_permissions:
             command.append("--dangerously-skip-permissions")
         command.append(task)
@@ -215,10 +248,20 @@ class ClaudeClient:
             )
 
     def start_background(
-        self, *, cwd: Path, name: str, task: str, ask_permissions: bool, trust_dir: Path
+        self,
+        *,
+        cwd: Path,
+        name: str,
+        task: str,
+        ask_permissions: bool,
+        trust_dir: Path,
+        model: str | None = None,
+        effort: str | None = None,
     ) -> str:
         """Start one background agent in ``cwd``; return its job id once Claude Code lists it."""
-        command = self.background_command(name, task, ask_permissions=ask_permissions)
+        command = self.background_command(
+            name, task, ask_permissions=ask_permissions, model=model, effort=effort
+        )
         try:
             result = self._run(command, cwd=cwd, timeout=LAUNCH_TIMEOUT)
         except ClaudeError as exc:

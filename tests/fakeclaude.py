@@ -52,6 +52,8 @@ class FakeClaude:
             job = self.jobs.get(args[1])
             if job is None:
                 return self._fail(f"No session matching '{args[1]}'.")
+            if not job.running:  # unlike rm, stop does not take an exited session
+                return self._fail(f"Session {args[1]} has already exited.")
             if self.stop_works:
                 if self.on_stop:
                     self.on_stop(job)
@@ -64,6 +66,13 @@ class FakeClaude:
                 return self._fail(f"No session matching '{args[1]}'.")
             return self._ok(f"removed {args[1]}\n")
         raise AssertionError(f"unexpected claude call: {command}")
+
+    def end_process(self, job_id: str) -> None:
+        """Claude Code ends a finished, unattached job's process after a while: the job stays
+        listed with its state, without a pid or status, and its registry entry goes."""
+        job = self.jobs[job_id]
+        job.running = False
+        self.registry(job).unlink(missing_ok=True)
 
     def _launch(self, args: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
         if self.launch_error is not None:

@@ -199,7 +199,9 @@ The recording is 156 × 42 cells, which Rich draws at 1922 × 1075 px, pinned to
 ## Spawn and close
 
 **spawn** validates the name (`[a-z][a-z0-9-]{0,31}`, not `agentmanager` or a Windows device
-name) and the task (not empty, no NUL, not starting with `-`, at most 8 KiB), checks a Windows
+name), the task (not empty, no NUL, not starting with `-`, at most 8 KiB), the optional `--model`
+(at most 200 characters from `A-Za-z0-9._:/@[]-`, starting with a letter or digit, so never an
+option or anything cmd.exe interprets) and `--effort` (one of Claude Code's levels), checks a Windows
 batch-file `claude` for cmd.exe metacharacters, and checks that `claude --help` offers `--bg`.
 The lifecycle lock lets one spawn or close run at a time per Claude home; a second one, such
 as an agent's parallel tool call, waits up to two minutes for its turn rather than failing.
@@ -208,7 +210,8 @@ same name, an existing `agentview/<name>` branch, or anything at `<repo>-<name>`
 the main checkout to be on the base with no merge, rebase, cherry-pick or revert in progress
 (close merges back there). It then saves
 an id-less record, runs `git worktree add -b agentview/<name> <path> <base commit>`, and runs
-`claude --bg -n <name> [--dangerously-skip-permissions] <task>` in the new worktree. The job id
+`claude --bg -n <name> [--model <model>] [--effort <level>] [--dangerously-skip-permissions] <task>`
+in the new worktree. The job id
 comes only from the `backgrounded · <id> · <name>` line, and launch counts as confirmed only
 when `claude agents --json --all` lists that id with the same name, worktree and a session id
 starting with the job id. The record is then saved with both ids. If Claude Code rejects the
@@ -256,6 +259,12 @@ is left. These checks narrow the window for a concurrent writer but cannot close
 written between the last check and the removal is lost with the worktree, as with
 `git worktree remove` itself.
 
+Claude Code may end a finished, unattached job's process by itself. The job is then listed with
+state `done` but no pid, and its registry entry is gone. Close skips `claude stop`, since there is
+nothing to stop, and makes every other check. If the process ends just before `claude stop`,
+which fails on an exited job, close reads the list again and carries on only if the job is no
+longer running.
+
 Nothing in the control path signals an agent's process, or uses `--force`, `-D`, `reset`,
 `clean` or Claude Code's discard flags. (A `git` or `claude` command agentview started itself
 that exceeds its timeout is ended by Python, and the step is reported as unconfirmed.) Each
@@ -265,6 +274,9 @@ command prints one JSON object with `--json`:
 schema_version, command, ok, agent{session_id, job_id, name, repo, worktree, branch, base},
 completed[], remaining[], attach_command, error{code, message, hint}
 ```
+
+A spawn given `--model` or `--effort` also has `model` or `effort`, as requested; without the
+flag the key is absent. They are not kept in the agent's record.
 
 Exit codes: 0 done, 1 failed or unconfirmed, 2 invalid input, 3 unavailable (no `claude`,
 no background agents, untrusted workspace, unsafe batch file), 4 refused, 130 interrupted.
