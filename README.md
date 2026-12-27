@@ -33,11 +33,17 @@ merged.
 
 ## What it shows
 
+- **What wants you, first**: the header starts with counts such as `2 need you, 1 ready to review,
+  3 working`, and AGENTS is listed in that order, after agentmanager.
 - **AGENTS**: every live interactive Claude Code session and background agent (`--all` adds
   other kinds and ended ones), with what it's doing right now (`editing`, `running tests`,
   `waiting on a subagent`), a loud **`needs you`** when it's blocked on you, how full its
-  context window is (`120k ctx`), its latest prompt, and any running subagents or agent-team teammates.
-  agentmanager is always listed first.
+  context window is (`120k ctx`), and any running subagents or agent-team teammates.
+- **What came out of it**: a background agent keeps its original task on screen, and when it ends
+  its turn, the first line of its own report and what its worktree holds: `ready to review`,
+  `finished with uncommitted work`, `finished with no changes`, `failed`, `stopped`, or
+  `merged, can be closed`. It stays listed (as `○`) after Claude Code ends its process, for as long
+  as its worktree exists. "Ready" means committed and unmerged, not that the work is correct.
 - **ACTIVITY**: the most recent tool calls across all agents, with file paths shown relative
   to their worktree.
 - **WORKTREES**: every worktree of every repository the agents touch, with a small branch

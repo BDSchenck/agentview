@@ -23,8 +23,8 @@ from agentview.sources.transcripts import open_regular
 MAX_REGISTRY_BYTES = 64 * 1024
 MAX_PID = 2**31 - 1  # pid_t is a signed 32-bit integer on POSIX
 # Session ids name transcript files, so only plain file-name characters are accepted.
-_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-_JOB_ID = re.compile(r"[0-9a-f]{8}")  # the short id `claude --bg` prints and `claude stop` takes
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+JOB_ID = re.compile(r"[0-9a-f]{8}")  # the short id `claude --bg` prints and `claude stop` takes
 _LIVENESS_RANK = {"alive": 0, "unknown": 1, "dead": 2}
 
 
@@ -81,7 +81,7 @@ if sys.platform == "win32":  # the ctypes Windows API only exists there
             kernel32.CloseHandle(handle)
 
 
-def _ms_to_datetime(value: Any) -> datetime | None:
+def ms_to_datetime(value: Any) -> datetime | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
@@ -90,7 +90,7 @@ def _ms_to_datetime(value: Any) -> datetime | None:
         return None
 
 
-def _optional_str(value: Any) -> str | None:
+def optional_str(value: Any) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
@@ -101,7 +101,7 @@ def parse_registry_entry(data: Any, liveness: Callable[[int], Liveness]) -> Sess
     session_id = data.get("sessionId")
     pid = data.get("pid")
     cwd = data.get("cwd")
-    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
+    if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
         return None
     if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid <= MAX_PID:
         return None
@@ -115,20 +115,20 @@ def parse_registry_entry(data: Any, liveness: Callable[[int], Liveness]) -> Sess
         pid=pid,
         cwd=cwd_path,
         cwd_raw=cwd,
-        name=_optional_str(data.get("name")),
-        kind=_optional_str(data.get("kind")) or "interactive",
-        raw_status=_optional_str(data.get("status")),
-        waiting_for=_optional_str(data.get("waitingFor")),
-        started_at=_ms_to_datetime(data.get("startedAt")),
-        updated_at=_ms_to_datetime(data.get("updatedAt")),
-        status_updated_at=_ms_to_datetime(data.get("statusUpdatedAt")),
-        version=_optional_str(data.get("version")),
+        name=optional_str(data.get("name")),
+        kind=optional_str(data.get("kind")) or "interactive",
+        raw_status=optional_str(data.get("status")),
+        waiting_for=optional_str(data.get("waitingFor")),
+        started_at=ms_to_datetime(data.get("startedAt")),
+        updated_at=ms_to_datetime(data.get("updatedAt")),
+        status_updated_at=ms_to_datetime(data.get("statusUpdatedAt")),
+        version=optional_str(data.get("version")),
         liveness=liveness(pid),
         # A background job's id is the start of its session id; any other value is not trusted
         # (opening a session by it could open the wrong one).
         job_id=job_id
         if isinstance(job_id := data.get("jobId"), str)
-        and _JOB_ID.fullmatch(job_id)
+        and JOB_ID.fullmatch(job_id)
         and session_id.startswith(job_id)
         else None,
     )
@@ -151,7 +151,7 @@ class SessionReader:
             current = by_id.get(record.session_id)
             if current is None or _preference(record) < _preference(current):
                 by_id[record.session_id] = record
-        return _without_shared_jobs(tuple(by_id.values())), notices
+        return without_shared_jobs(tuple(by_id.values())), notices
 
     def read_all(self) -> tuple[list[SessionRecord], tuple[str, ...]]:
         """Like :meth:`read`, but every usable entry, even several with one session id."""
@@ -188,7 +188,7 @@ class SessionReader:
         return records, notices
 
 
-def _without_shared_jobs(records: tuple[SessionRecord, ...]) -> tuple[SessionRecord, ...]:
+def without_shared_jobs(records: tuple[SessionRecord, ...]) -> tuple[SessionRecord, ...]:
     """Drop a job id that fits more than one session: ``claude attach`` with it could open the
     other one."""
     return tuple(

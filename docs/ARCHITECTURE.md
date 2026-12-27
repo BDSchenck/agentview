@@ -12,6 +12,7 @@ flowchart LR
   Registry[sessions/*.json] --> Builder[SnapshotBuilder]
   Transcripts[transcript tails] --> Builder
   Usage[incremental usage ledger] --> Builder
+  Jobs[claude agents --json --all] --> Builder
   Git[read-only git queries] --> Builder
   Builder --> Snapshot[(immutable Snapshot)]
   Snapshot --> Render[Rich renderer]
@@ -26,7 +27,8 @@ flowchart LR
 | Module | Responsibility |
 |---|---|
 | `sources/sessions.py` | Parse `sessions/*.json`, validate each entry, check PID liveness, drop duplicate session ids. |
-| `sources/transcripts.py` | Find a session's transcript, read a bounded tail, and work out the latest human prompt, current activity, recent tool calls and running subagents. |
+| `sources/transcripts.py` | Find a session's transcript, read a bounded tail, and work out the latest human prompt, current activity, closing report, recent tool calls and running subagents. |
+| `sources/jobs.py` | Poll `claude agents --json --all` for background agents' states, with a TTL, a timeout and a fallback. |
 | `sources/usage.py` | TODAY totals: reads transcripts forward from a saved offset and dedupes tokens by API message id. |
 | `sources/git.py` | Discover repositories and worktrees and measure them, with TTL caches. |
 | `snapshot.py` | Join everything: agents ↔ worktrees, tool calls ↔ worktrees, shared-worktree flags, ordering. |
@@ -52,8 +54,47 @@ transcript file), a positive 32-bit PID and an absolute cwd, and files over 64 K
 `jobId`); `--all` adds other kinds and dead ones. A session whose registry name is
 `agentmanager` is listed first; that is presentation only and grants nothing.
 
+AGENTS is ordered by what wants the user: agentmanager, needs you, failed, ready to review, working,
+then the rest. The header starts with the same counts (`attention()` in `model.py` decides both).
+
 Status mapping: `waiting` → **needs you**; `idle` → *idle Nm*; `busy` → the phrase inferred
 from the transcript (or *working*).
+
+## Background agents
+
+The registry says whether a background agent is busy, but not how it ended, and its entry goes when
+Claude Code ends the process of an agent that has been finished for a while. Both answers come from
+[`claude agents --json --all`](https://code.claude.com/docs/en/agent-view.md), the documented
+interface. It starts a program, so it runs on the collection thread at most every 4 seconds (1 second
+when the registry shows that a background agent came, went or changed status), with a 3-second
+timeout. After a failure it is left alone for 20 seconds, the last good list stands in for up to 30,
+and then the readout carries on from the registry alone, with a notice. Without a `claude` on `PATH`
+there is no notice. Rows that cannot be used are skipped, and a state agentview does not know is
+`null`. `JobReader` takes the function that fetches the list, so the demo and the tests supply their
+own.
+
+**Outcome.** The registry's `busy` and `waiting` are fresher than the polled state and win. `blocked`
+is *needs you*, `working` without a busy process is *between steps*, and `failed` and `stopped` are
+shown as such. `done` only means that the last turn ended, so what it left is read from Git:
+
+| `outcome` | When a `done` agent's linked worktree… |
+|---|---|
+| `uncommitted_work` | has changed or untracked files |
+| `ready_to_review` | is clean, with commits that no trunk has |
+| `merged` | is clean, and commits made in it are now in a trunk |
+| `no_changes` | is clean, with nothing unmerged, and its log shows no commit made in it |
+| `nothing_to_merge` | is clean, with nothing unmerged, and it cannot be told which of those two it is |
+| `finished` | is not a linked worktree, or could not be measured |
+
+None of these says that the work is correct. A squashed or rebased merge leaves the branch's own
+commits outside trunk, so it still reads as ready to review.
+
+**Which ended agents are listed.** A job that has no live registry entry is still shown if it is
+`working` or `blocked`, or if its folder is in a linked worktree that still exists (read from the
+`.git` file, before any Git command runs). Finished jobs that ran in a main checkout, or whose
+worktree is gone, are left out, so they neither pile up nor pull their repositories in; `--all` shows
+them. Such an agent has status `dead` and is drawn with `○`. It does not count as being in its
+worktree or towards TODAY.
 
 ## Transcripts
 
@@ -73,6 +114,11 @@ Summaries are cached until the file's size or mtime changes.
   (nearest 10k) or, from a million, `1.2m ctx` (nearest 100k).
 - **Latest prompt**: the last `user` record from a human. Tool results, meta records, system
   reminders, slash-command envelopes and interruption notices are skipped.
+- **Task**: a background agent's first human prompt, from the first 512 KB of the file. It is kept in
+  memory once found and never stored. The latest prompt is shown too when it differs.
+- **Result**: the first line of the last assistant text that says something (headings, rules, code
+  blocks and a bare "Done." are passed over), if no tool call or prompt followed it. It is shown as
+  `reported:`, because it is the agent's claim.
 - **Activity phrase**: taken from the last meaningful record. Each tool has its own phrase, a
   shell command that runs a test suite reads as *running tests*, a thinking block or tool
   result reads as *thinking*, and assistant text reads as *writing a reply*.
@@ -117,6 +163,13 @@ Per worktree: `status --porcelain=v2 --branch -z` (change counts plus HEAD, bran
 state, so every measurement carries a fresh identity even while the worktree list is cached),
 `log -1 --format=%ct`, `rev-list --left-right --count trunk...HEAD` and `diff --shortstat HEAD`.
 
+Linked worktrees are also measured against everywhere their work may have been merged: trunk, its
+local branch (local `main` is often ahead of `origin/main`) and the main checkout's branch.
+`rev-list --count HEAD --not …` gives `unmerged`. When that is 0, a branch whose work was merged and
+one that never had any look the same in the commit graph, so the worktree's own HEAD log
+(`log -g HEAD`) decides: `merged` is true only if it records a commit made there that is still part
+of HEAD, false if the log goes back to the worktree's creation without one, and `null` otherwise.
+
 One-shot and `--json` re-list worktrees and measure everything. In watch mode the worktree
 list is cached for 10 s, and measurements older than 3 s are refreshed for at most three
 worktrees per frame, oldest first. Collection runs on a worker thread, so the screen stays
@@ -135,6 +188,13 @@ When the set of visible sessions or their working directories changes, the build
 discovery cache (measurements are kept), so a worktree created or removed along with an agent
 appears or disappears on the next frame instead of after the 10-second discovery interval.
 
+## Fitting the height
+
+In watch mode, when everything does not fit, WORKTREES goes to one line each first, and ACTIVITY
+shrinks, down to one line, so that each agent keeps the line that matters most: its question, its
+report or its latest prompt. After that the most urgent agents keep theirs. ACTIVITY's rule says how
+many calls are left out when there is no line for it.
+
 ## JSON schema (v1)
 
 `agentview --json` prints one object. Every dataclass field appears under the same name. Times
@@ -145,9 +205,10 @@ other targets are sanitised and shortened for display. `relative_target` uses `/
 
 ```text
 Snapshot  schema_version, generated_at, demo, agents[], activity[], repos[], today, notices[]
-Agent     id, pid, name, color, kind, liveness, status, status_text, status_since, waiting_for,
+Agent     id, pid (null once its process has ended), name, color, kind, liveness, status, status_text, status_since, waiting_for,
           cwd, repo_id, worktree_id, latest_prompt, latest_prompt_at, last_activity_at,
-          started_at, subagents[], context_tokens, job_id
+          started_at, subagents[], context_tokens, job_id, job_state, outcome, outcome_text,
+          task, result
 Subagent  id, parent_session_id, name, description, agent_type, spawn_depth, cwd, worktree_id,
           status_text, last_activity_at
 Activity  id, session_id, subagent_id, timestamp, agent_name, agent_color, tool, target,
@@ -155,11 +216,16 @@ Activity  id, session_id, subagent_id, timestamp, agent_name, agent_color, tool,
 Repo      id, path, label, color, trunk, worktrees[]
 Worktree  id, repo_id, path, label, branch, head_sha, is_main, is_bare, is_detached,
           is_prunable, ahead, behind, added, deleted, changed, untracked, last_commit_at,
-          agent_ids[], shared, stale
+          agent_ids[], shared, stale, unmerged, merged
 Today     local_date, agents, tool_calls, tokens_in, tokens_out
 ```
 
-`status` is one of `busy`, `idle`, `waiting`, `unknown` or `dead`. `color` is one of the eight
+`status` is one of `busy`, `idle`, `waiting`, `unknown` or `dead`. For background agents,
+`job_state` is Claude Code's own `working`, `blocked`, `done`, `failed` or `stopped`; `outcome` is
+`working`, `needs_you`, `failed`, `stopped` or one of those [above](#background-agents), and
+`outcome_text` says it in words. `result` is set only when the agent is not working. An ended agent
+that is still listed has `status` and `liveness` `dead`; read `outcome` to see how it ended. All of
+these, and a worktree's `unmerged` and `merged`, are `null` when they do not apply or are not known. `color` is one of the eight
 Claude Code colour names. `activity` holds at most the newest 100 calls.
 
 ## The demo
@@ -168,7 +234,8 @@ Claude Code colour names. `activity` holds at most the newest 100 calls.
 
 - `claude/`: a Claude home whose registry entries (PID = the demo process, so they are alive)
   and transcripts come and go during the script: agentmanager is `interactive`, the four
-  workers are `bg` with a `jobId`, as real background agents are;
+  workers are `bg` with a `jobId`, as real background agents are. The demo answers for
+  `claude agents` itself, from the same entries, and never runs the real one;
 - `repos/harbor` and `repos/orbit`: two small real repositories. Worker worktrees are created
   beside them (`repos/harbor-api` and so on), exactly where `agentview spawn` would put them.
 
@@ -290,7 +357,8 @@ Then add a case to `tests/test_transcripts.py`.
 In `--watch`, the highlighted row is an agent id. Enter (or a click, mapped to a row through
 the layout's row map) builds `claude attach <job id>` from the job id in the agent's registry
 entry, which is kept only when it is the prefix of that entry's session id and of no other
-registered session's; an agent without one, or of any kind but `bg`, is not opened. Enter acts only on a row that is visible, and a
+registered session's; an agent without one, or of any kind but `bg`, is not opened. An agent
+whose process has ended opens too while Claude Code lists it: `claude attach` restarts it. Enter acts only on a row that is visible, and a
 highlight whose agent leaves or no longer fits is dropped; presses that arrive with a resize are
 ignored, since the rows they refer to have moved. The loop stops Rich's live display,
 hands the terminal back (`KeyReader.suspend`), runs the command until it exits, then takes the

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -227,3 +228,88 @@ def test_untrusted_text_is_not_markup() -> None:
 def test_notice_line() -> None:
     out = text_of(snapshot(notices=("git was not found", "other")), 100)
     assert "! git was not found  (+1 more)" in out
+
+
+def finished(name: str, outcome: str, **kw) -> Agent:
+    from agentview.snapshot import OUTCOME_TEXT
+
+    fields = dict(
+        kind="bg", outcome=outcome, outcome_text=OUTCOME_TEXT[outcome], job_state="done",
+        task=f"task for {name}", latest_prompt=f"task for {name}", result=f"{name} did it",
+    )  # fmt: skip
+    return replace(agent(name, "idle", "idle"), **{**fields, **kw})
+
+
+def test_header_starts_with_what_needs_the_user() -> None:
+    agents = [
+        agent("a", "waiting", "needs you"),
+        finished("b", "needs_you"),
+        finished("c", "failed"),
+        finished("d", "ready_to_review"),
+        *(agent(f"w{i}") for i in range(3)),
+        finished("e", "merged"),
+    ]
+    header = text_of(snapshot(agents), 110).splitlines()[0]
+    assert header.startswith(
+        "2 need you, 1 failed, 1 ready to review, 3 working  ·  agentview  ·  8 agents  ·  1 repo"
+    )
+    tight = text_of(snapshot(agents), 62).splitlines()[0]
+    assert tight.startswith("2 need you, 1 failed, 1 ready to review, 3 working  ")
+    assert "agentview" not in tight
+    assert text_of(snapshot([agent("a", "waiting")]), 80).startswith("1 needs you  ·")
+    assert text_of(snapshot([agent("a", "idle")]), 80).startswith("agentview  ·  1 agent")
+
+
+@pytest.mark.parametrize("width", [110, 70, 50])
+def test_every_outcome_is_legible_without_colour(width: int) -> None:
+    from agentview.snapshot import OUTCOME_TEXT
+
+    seen = set()
+    for outcome in OUTCOME_TEXT:
+        row = text_of(snapshot([finished("x", outcome)]), width).splitlines()[3]
+        words = row[row.index("x") + 1 : row.index("api")]
+        assert "…" not in words
+        seen.add(" ".join(words.split()))
+    assert len(seen) == len(OUTCOME_TEXT)
+
+
+def test_task_result_and_a_later_prompt() -> None:
+    out = text_of(snapshot([finished("api", "ready_to_review")]), 100)
+    assert "› task for api" in out and "reported: api did it" in out and "latest:" not in out
+    out = text_of(snapshot([finished("api", "merged", latest_prompt="now this")]), 100)
+    assert "› task for api" in out and "› latest: now this" in out
+    out = text_of(snapshot([finished("api", "needs_you", result="Which one?")]), 100)
+    assert "? Which one?" in out and "reported" not in out
+
+
+def test_an_agent_that_is_not_running_is_drawn_hollow() -> None:
+    gone = finished("api", "ready_to_review", status="dead", liveness="dead", pid=None)
+    lines = text_of(snapshot([gone]), 100).splitlines()
+    assert lines[0].startswith("1 ready to review  ·  agentview  ·  1 agent")
+    assert any(line.startswith("○ api") and "ready to review" in line for line in lines)
+
+
+def test_activity_gives_way_to_agents_when_height_is_tight() -> None:
+    agents = [agent("ask", "waiting", waiting_for="Approve?")]
+    agents += [finished(f"done{i}", "ready_to_review") for i in range(5)]
+    acts = [
+        Activity(f"a{i}", "id", None, NOW, "ask", "blue", "Read", "x", "text", None, None, None)
+        for i in range(20)
+    ]
+
+    def sections(height: int) -> tuple[int, int, str]:
+        out = text_of(snapshot(agents, activity=acts), 100, height=height, watch=True)
+        lines = [line for line in out.splitlines() if line.strip()]
+        assert len(out.rstrip("\n").splitlines()) <= height
+        at = [next(i for i, x in enumerate(lines) if x.startswith(t)) for t in ("AGENTS", "ACTIVITY", "WORKTREES")]  # fmt: skip
+        return at[1] - at[0] - 1, at[2] - at[1] - 1, out
+
+    roomy = sections(60)
+    assert roomy[1] == 9 and roomy[2].count("reported:") == 5
+    for height in range(12, 40):
+        shown, activity, out = sections(height)
+        assert activity < shown or activity == 1, height
+        assert "more calls" in out  # always says how many it left out
+        if height >= 26:
+            assert "? Approve?" in out and out.count("reported:") == 5, height
+    assert sections(26)[1] < roomy[1]

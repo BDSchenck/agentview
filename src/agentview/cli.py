@@ -26,6 +26,7 @@ from agentview.model import Agent, Snapshot, snapshot_to_dict
 from agentview.paths import claude_home, configured_roots, sanitize_display
 from agentview.render import render_layout, render_snapshot
 from agentview.snapshot import SnapshotBuilder
+from agentview.sources.jobs import JobReader
 
 if TYPE_CHECKING:
     from agentview.demo import DemoWorld
@@ -177,7 +178,8 @@ def attach_command(agent: Agent, claude: str | None = None) -> list[str] | str:
         if agent.name == MANAGER_NAME:
             return "agentmanager is already open in its own pane"
         return f"{agent.name} is not a background agent: switch to its own terminal"
-    if agent.status == "dead":
+    # One whose process Claude Code ended is still in its job list, and attach restarts it.
+    if agent.status == "dead" and agent.job_state is None:
         return f"{agent.name} has ended"
     # The job id Claude Code recorded, never one derived here; and it must belong to this
     # session (a job id is the prefix of its session id), or the wrong session could open.
@@ -473,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         claude_home=claude_home(),
         roots=configured_roots(args.root, cwd=Path.cwd()),
         include_all=args.all,
+        jobs=JobReader(),
     )
 
     def collect(refresh_all: bool) -> Snapshot:

@@ -161,6 +161,16 @@ def test_all_workers_finish_clean_and_committed(run) -> None:
         assert (trees(snap)[label].changed, trees(snap)[label].untracked) == (0, 0)
 
 
+def test_outcomes_follow_the_story(run) -> None:
+    asking = agent(run["snap"][6.5], "docs")
+    assert (asking.job_state, asking.outcome) == ("blocked", "needs_you")
+    done = [agent(run["snap"][14.25], name) for name in WORKERS]
+    assert {a.outcome for a in done} == {"ready_to_review"}
+    assert all(a.task == script.TASKS[a.name] and a.result for a in done)
+    merged = run["snap"][18]
+    assert [agent(merged, n).outcome for n in WORKERS] == ["merged"] * 3 + ["ready_to_review"]
+
+
 def test_merges_move_trunk_and_the_graph(run) -> None:
     snap = run["snap"]
     # Three --no-ff merges: each branch is now behind main by the other two branches' commits

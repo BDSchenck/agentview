@@ -17,12 +17,18 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agentview.paths import exists, is_dir, normalize_path
+from agentview.paths import exists, is_dir, is_file, normalize_path
 
 DISCOVERY_TTL = 10.0
 FACTS_TTL = 3.0
 STALE_AFTER = 15.0
+MAX_REFLOG = 200
 _ZERO_SHA = re.compile(r"^0+$")
+# Reflog subjects of steps that made a commit in this worktree.
+_COMMITTED = re.compile(
+    r"(?:commit|cherry-pick|revert|am)\b|rebase.*\((?:pick|reword|edit|squash|fixup|continue)\)"
+)
+_CREATED = re.compile(r"$|reset: moving to HEAD$")  # the entries `git worktree add` leaves
 
 
 def git_environment(base: dict[str, str] | None = None) -> dict[str, str]:
@@ -67,6 +73,8 @@ class WorktreeFacts:
     head: str | None = None  # None with identity=True: an unborn branch
     branch: str | None = None
     detached: bool = False
+    unmerged: int | None = None  # see model.Worktree
+    merged: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -101,7 +109,12 @@ class _RepoCache:
     checked_at: float
     path: Path
     trunk_ref: str | None
+    merge_refs: tuple[str, ...]  # everywhere finished work may have been merged into
     entries: tuple[WorktreeEntry, ...]
+
+
+# (worktree id, entry, trunk ref, refs its work may be merged into)
+_Measurable = tuple[str, WorktreeEntry, "str | None", tuple[str, ...]]
 
 
 @dataclass
@@ -184,6 +197,28 @@ def parse_shortstat(text: str) -> tuple[int, int]:
     added = re.search(r"(\d+) insertion", text)
     deleted = re.search(r"(\d+) deletion", text)
     return (int(added.group(1)) if added else 0, int(deleted.group(1)) if deleted else 0)
+
+
+def in_linked_worktree(path: Path) -> bool:
+    """Is this existing folder inside a linked worktree (``git worktree add``)? Answered from its
+    ``.git`` file, without running Git."""
+    if not is_dir(path):
+        return False
+    for folder in (path, *path.parents):
+        marker = folder / ".git"
+        if is_dir(marker):
+            return False  # a main checkout
+        if not is_file(marker):
+            continue
+        try:
+            with marker.open("rb") as fh:
+                text = fh.read(4096).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        # <repository>/.git/worktrees/<name>; a submodule's points into .git/modules instead.
+        if text.startswith("gitdir:") and Path(text[7:].strip()).parent.name == "worktrees":
+            return True
+    return False
 
 
 def _is_symlink(path: Path) -> bool:
@@ -324,8 +359,9 @@ class GitReader:
         entries = parse_worktree_porcelain(listing)
         if not entries:
             return cached
-        repo = _RepoCache(now, entries[0].path, None, entries)
+        repo = _RepoCache(now, entries[0].path, None, (), entries)
         repo.trunk_ref = self._trunk(repo.path, entries[0])
+        repo.merge_refs = self._merge_refs(repo.path, entries[0], repo.trunk_ref)
         self._cache.repos[common] = repo
         return repo
 
@@ -342,9 +378,57 @@ class GitReader:
                 return ref
         return None
 
+    def _merge_refs(
+        self, repo_path: Path, main: WorktreeEntry, trunk_ref: str | None
+    ) -> tuple[str, ...]:
+        """Trunk, its local branch and the main checkout's branch. Work is merged locally first,
+        so the remote's trunk alone would call merged work unmerged until it is pushed."""
+        refs = [trunk_ref] if trunk_ref else []
+        local = []
+        if trunk_ref and trunk_ref.startswith("refs/remotes/"):
+            local.append("refs/heads/" + trunk_ref.split("/", 3)[-1])
+        if main.branch and not main.is_bare:
+            local.append(f"refs/heads/{main.branch}")
+        for ref in local:
+            verify = ("rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+            if ref not in refs and self.run(repo_path, *verify) is not None:
+                refs.append(ref)
+        return tuple(refs)
+
     # ----------------------------------------------------------------- facts
 
-    def _measure(self, entry: WorktreeEntry, trunk_ref: str | None) -> WorktreeFacts:
+    def _merge_state(
+        self, path: Path, branch: str | None, refs: Sequence[str]
+    ) -> tuple[int | None, bool | None]:
+        """``(unmerged, merged)`` for a linked worktree, as :class:`~agentview.model.Worktree`
+        defines them."""
+        others = [ref for ref in refs if ref != f"refs/heads/{branch}"]
+        if not others:
+            return None, None
+        count = self._text(path, "rev-list", "--count", "HEAD", "--not", *others, "--")
+        if count is None or not count.isdigit():
+            return None, None
+        if int(count) > 0:
+            return int(count), False
+        # Nothing unmerged: either its commits were merged or it never made any, and the commit
+        # graph looks the same. This worktree's own HEAD log tells them apart, if it is kept.
+        log = self._text(
+            path, "log", "-g", "-n", str(MAX_REFLOG), "--no-show-signature", "--format=%H%x09%gs", "HEAD", "--"
+        )  # fmt: skip
+        if not log:
+            return 0, None
+        entries = [line.partition("\t")[::2] for line in log.splitlines()]
+        made = next((commit for commit, step in entries if _COMMITTED.match(step)), None)
+        if made is None:
+            whole = len(entries) < MAX_REFLOG and _CREATED.match(entries[-1][1].strip())
+            return 0, False if whole else None
+        # The commit may since have been thrown away by a reset: then it was not merged.
+        kept = self.run(path, "merge-base", "--is-ancestor", made, "HEAD") is not None
+        return 0, True if kept else None
+
+    def _measure(
+        self, entry: WorktreeEntry, trunk_ref: str | None, merge_refs: Sequence[str] = ()
+    ) -> WorktreeFacts:
         path = entry.path
         output = self.run(
             path,
@@ -383,8 +467,12 @@ class GitReader:
             path, "diff", "--no-ext-diff", "--no-textconv", "--shortstat", "HEAD", "--"
         )
         added, deleted = parse_shortstat(stat) if stat is not None else (None, None)
+        branch = facts.branch if facts.identity else entry.branch
+        unmerged, merged = self._merge_state(path, branch, merge_refs)
         return replace(
             facts,
+            unmerged=unmerged,
+            merged=merged,
             ahead=ahead,
             behind=behind,
             added=added,
@@ -410,17 +498,20 @@ class GitReader:
             return (), ("git was not found; worktrees are unavailable",)
 
         now = self._monotonic()
-        measurable: list[tuple[str, WorktreeEntry, str | None]] = []
+        measurable: list[_Measurable] = []
         for repo in repos.values():
-            for entry in repo.entries:
+            for index, entry in enumerate(repo.entries):
                 if not entry.is_bare and not entry.is_prunable and is_dir(entry.path):
-                    measurable.append((normalize_path(entry.path), entry, repo.trunk_ref))
+                    # The main checkout is where work is merged, not a branch of work itself.
+                    refs = repo.merge_refs if index else ()
+                    key = normalize_path(entry.path)
+                    measurable.append((key, entry, repo.trunk_ref, refs))
 
         if refresh_all:
             due = measurable
         else:
             # Watch mode: refresh only the few oldest expired worktrees per frame.
-            def age_key(item: tuple[str, WorktreeEntry, str | None]) -> float:
+            def age_key(item: _Measurable) -> float:
                 cached = self._cache.facts.get(item[0])
                 return cached.measured_at if cached else -1.0
 
@@ -430,8 +521,9 @@ class GitReader:
                 if now - age_key(item) >= FACTS_TTL or item[0] not in self._cache.facts
             ]
             due = sorted(due, key=age_key)[: self.max_refresh]
-        for key, entry, trunk_ref in due:
-            self._cache.facts[key] = _FactsCache(self._monotonic(), self._measure(entry, trunk_ref))
+        for key, entry, trunk_ref, refs in due:
+            facts = self._measure(entry, trunk_ref, refs)
+            self._cache.facts[key] = _FactsCache(self._monotonic(), facts)
 
         result: list[RepoState] = []
         for common, repo in repos.items():

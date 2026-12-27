@@ -18,11 +18,14 @@ from pathlib import Path
 
 from agentview.colors import MANAGER_COLOR, agent_color, repo_color
 from agentview.model import (
+    ATTENTION_ORDER,
     SCHEMA_VERSION,
     Activity,
     Agent,
     AgentColor,
     AgentStatus,
+    JobState,
+    Outcome,
     Repo,
     SessionRecord,
     Snapshot,
@@ -31,15 +34,30 @@ from agentview.model import (
     ToolCall,
     TranscriptSummary,
     Worktree,
+    attention,
 )
-from agentview.paths import is_within, normalize_path, sanitize_display
-from agentview.sources.git import GitReader, RepoState
-from agentview.sources.sessions import SessionReader
+from agentview.paths import is_dir, is_within, normalize_path, sanitize_display
+from agentview.sources.git import GitReader, RepoState, in_linked_worktree
+from agentview.sources.jobs import BackgroundJob, JobReader
+from agentview.sources.sessions import SessionReader, pid_liveness, without_shared_jobs
 from agentview.sources.transcripts import TranscriptReader
 from agentview.sources.usage import UsageLedger
 
 MAX_ACTIVITY = 100
 _STATUS_ORDER = {"waiting": 0, "busy": 1, "idle": 2, "unknown": 3, "dead": 4}
+OUTCOME_TEXT: dict[Outcome, str] = {
+    "working": "working",
+    "needs_you": "needs you",
+    "failed": "failed",
+    "stopped": "stopped",
+    "ready_to_review": "ready to review",
+    "uncommitted_work": "finished with uncommitted work",
+    "no_changes": "finished with no changes",
+    "merged": "merged, can be closed",
+    "nothing_to_merge": "finished, nothing to merge",
+    "finished": "finished",
+}
+_OUTCOME_ORDER = {outcome: index for index, outcome in enumerate(OUTCOME_TEXT)}
 # Interactive sessions and Claude Code background agents (``claude --bg``) are agents; other
 # kinds (SDK jobs and the like) are only shown with --all.
 VISIBLE_KINDS = ("interactive", "bg")
@@ -76,6 +94,43 @@ def _status_text(status: AgentStatus, doing: str | None) -> str:
     }[status]
 
 
+def _rest_order(agent: Agent) -> int:
+    """Among agents that want nothing: finished ones by what they left, then the others."""
+    if attention(agent) != "rest":
+        return 0
+    return _OUTCOME_ORDER[agent.outcome] if agent.outcome else len(_OUTCOME_ORDER)
+
+
+def job_outcome(
+    status: AgentStatus, state: JobState | None, worktree: Worktree | None
+) -> Outcome | None:
+    """Where a background agent stands, or ``None`` when Claude Code's job list does not say.
+
+    ``status`` is the registry's and is fresher than the polled ``state``, so a session that is
+    busy or waiting is never called finished. ``done`` only means its last turn ended: what that
+    left behind is read from Git, and stays plain "finished" where Git cannot tell.
+    """
+    if state is None:
+        return None
+    if status == "waiting" or (state == "blocked" and status != "busy"):
+        return "needs_you"
+    if status == "busy" or state == "working":
+        return "working"
+    if state == "failed" or state == "stopped":
+        return state
+    if worktree is None or worktree.is_main:  # changes there need not be this agent's
+        return "finished"
+    if worktree.changed or worktree.untracked:
+        return "uncommitted_work"
+    if worktree.changed is None or worktree.untracked is None or worktree.unmerged is None:
+        return "finished"
+    if worktree.unmerged > 0:
+        return "ready_to_review"
+    if worktree.merged is None:
+        return "nothing_to_merge"
+    return "merged" if worktree.merged else "no_changes"
+
+
 class SnapshotBuilder:
     """Owns the readers (and their caches) and builds a snapshot on demand."""
 
@@ -87,13 +142,17 @@ class SnapshotBuilder:
         include_all: bool = False,
         local_tz: tzinfo | None = None,
         git: GitReader | None = None,
+        jobs: JobReader | None = None,
     ) -> None:
+        """``jobs`` reads Claude Code's own list of background agents. Without it, only sessions
+        in the registry are shown, and without outcomes."""
         self.roots = tuple(roots)
         self.include_all = include_all
         self.local_tz = local_tz
         self.sessions = SessionReader(claude_home)
         self.transcripts = TranscriptReader(claude_home)
         self.git = git or GitReader()
+        self.jobs = jobs
         self.usage = UsageLedger(local_tz=local_tz)
         self._topology: frozenset[tuple[str, str]] | None = None
         self._today_scan: tuple[float, date, dict[Path, str]] | None = None
@@ -115,6 +174,14 @@ class SnapshotBuilder:
             for r in records
             if self.include_all or (r.kind in VISIBLE_KINDS and r.liveness != "dead")
         ]
+        jobs, job_notes = self._jobs(records)
+        notes.extend(job_notes)
+        ended = self._without_session(jobs, {r.session_id for r in visible})
+        if ended:
+            # A job id that fits several sessions must open none of them, listed ones included.
+            others = [r for r in records if r.session_id not in {e.session_id for e in ended}]
+            checked = {r.session_id: r for r in without_shared_jobs((*others, *ended))}
+            visible = [checked[r.session_id] for r in (*visible, *ended)]
         unknown = sum(1 for r in visible if r.liveness == "unknown")
         if unknown:
             notes.append(f"could not check whether {unknown} session(s) are still running")
@@ -136,7 +203,10 @@ class SnapshotBuilder:
         }
 
         def effective_cwd(record: SessionRecord) -> Path:
-            return summaries[record.session_id].latest_cwd or record.cwd
+            latest = summaries[record.session_id].latest_cwd
+            if latest is None or (record.liveness == "dead" and not is_dir(latest)):
+                return record.cwd
+            return latest
 
         cwds = [effective_cwd(r) for r in visible]
         cwds += [s.cwd for subs in subagents.values() for s, _ in subs if s.cwd]
@@ -162,6 +232,7 @@ class SnapshotBuilder:
                     best = place
             return best
 
+        worktrees = {wt.id: wt for repo in repos for wt in repo.worktrees}
         names = _agent_names(visible, summaries)
         agents: list[Agent] = []
         activity: list[Activity] = []
@@ -177,22 +248,33 @@ class SnapshotBuilder:
                 replace(sub, worktree_id=(p.worktree_id if (p := place_of(sub.cwd)) else None))
                 for sub, _ in subagents[record.session_id]
             )
+            background = record.kind == "bg"
+            job = jobs.get(record.session_id) if background else None
+            state = job.state if job else None
+            outcome = job_outcome(
+                status, state, worktrees.get(place.worktree_id) if place else None
+            )
+            waiting_for = record.waiting_for
+            if waiting_for is None and job and outcome == "needs_you":
+                waiting_for = job.waiting_for
             agents.append(
                 Agent(
                     id=record.session_id,
                     job_id=record.job_id,
-                    pid=record.pid,
+                    pid=record.pid or None,
                     name=name,
                     color=color,
                     kind=record.kind,
                     liveness=record.liveness,
                     status=status,
                     status_text=_status_text(status, summary.doing),
-                    status_since=record.status_updated_at or record.updated_at,
+                    status_since=(
+                        record.status_updated_at
+                        or record.updated_at
+                        or (summary.latest_at if record.liveness == "dead" else None)
+                    ),
                     waiting_for=(
-                        sanitize_display(record.waiting_for, limit=200)
-                        if record.waiting_for
-                        else None
+                        sanitize_display(waiting_for, limit=200) or None if waiting_for else None
                     ),
                     cwd=cwd,
                     repo_id=place.repo_id if place else None,
@@ -203,6 +285,11 @@ class SnapshotBuilder:
                     started_at=record.started_at,
                     subagents=subs,
                     context_tokens=summary.context_tokens,
+                    job_state=state,
+                    outcome=outcome,
+                    outcome_text=OUTCOME_TEXT[outcome] if outcome else None,
+                    task=self.transcripts.first_prompt(summary.path) if background else None,
+                    result=summary.closing_text if outcome not in (None, "working") else None,
                 )
             )
             producers = [(None, name, summary)] + [
@@ -217,7 +304,14 @@ class SnapshotBuilder:
 
         managers = {r.session_id for r in visible if r.name == MANAGER_NAME}
         agents.sort(
-            key=lambda a: (a.id not in managers, _STATUS_ORDER[a.status], a.name.casefold(), a.id)
+            key=lambda a: (
+                a.id not in managers,
+                ATTENTION_ORDER[attention(a)],
+                _rest_order(a),
+                _STATUS_ORDER[a.status],
+                a.name.casefold(),
+                a.id,
+            )
         )
         activity.sort(key=lambda a: a.id)
         activity.sort(
@@ -236,6 +330,56 @@ class SnapshotBuilder:
             today=today,
             notices=tuple(dict.fromkeys(notes)),
         )
+
+    def _jobs(
+        self, records: Sequence[SessionRecord]
+    ) -> tuple[dict[str, BackgroundJob], tuple[str, ...]]:
+        """Claude Code's background jobs by session id, asked for again sooner when the registry
+        shows that one came, went or changed status."""
+        if self.jobs is None:
+            return {}, ()
+        changes = frozenset(
+            (r.session_id, r.raw_status, r.liveness) for r in records if r.kind == "bg"
+        )
+        jobs, notices = self.jobs.read(changes)
+        return {job.session_id: job for job in jobs}, notices
+
+    def _without_session(
+        self, jobs: dict[str, BackgroundJob], shown: set[str]
+    ) -> list[SessionRecord]:
+        """Listed jobs the registry no longer shows, because Claude Code ended their process.
+
+        One that is not finished (working or blocked) is always kept. A finished one is kept
+        while it is in a linked worktree that still exists: there may be work to review there,
+        and jobs without one would otherwise pile up on screen for ever."""
+        kept = []
+        for job in jobs.values():
+            if job.session_id in shown:
+                continue
+            record = SessionRecord(
+                session_id=job.session_id,
+                pid=job.pid or 0,
+                cwd=Path(job.cwd),
+                cwd_raw=job.cwd,
+                name=job.name,
+                kind="bg",
+                raw_status=job.status,
+                waiting_for=job.waiting_for,
+                started_at=job.started_at,
+                updated_at=None,
+                status_updated_at=None,
+                version=None,
+                liveness=pid_liveness(job.pid) if job.pid else "dead",
+                job_id=job.job_id,
+            )
+            if not self.include_all and job.state not in ("working", "blocked"):
+                if not in_linked_worktree(record.cwd):  # it may have moved into one since
+                    path = self.transcripts.locate(record)
+                    latest = self.transcripts.summarize(path).latest_cwd
+                    if latest is None or not in_linked_worktree(latest):
+                        continue
+            kept.append(record)
+        return kept
 
     def _today(
         self,
@@ -371,6 +515,8 @@ def _label_repos(states: tuple[RepoState, ...]) -> tuple[tuple[Repo, ...], list[
                     agent_ids=(),
                     shared=False,
                     stale=wt.stale,
+                    unmerged=facts.unmerged,
+                    merged=facts.merged,
                 )
             )
             if not entry.is_bare:
