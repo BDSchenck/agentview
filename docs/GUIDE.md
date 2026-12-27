@@ -180,6 +180,9 @@ request, read once a minute:
 | `ready to merge` | everything passed, and GitHub would merge it |
 | `needs your OK` | everything else passed, and the change is risky: open `land-api` and say yes |
 
+The row is a hint, read from what GitHub has reported so far: `needs your OK` can appear before every check
+has been reported. The rule on GitHub still keeps the change out until all the checks it requires have passed.
+
 An answer older than five minutes shows its age (`7m old: checks running`), and after an hour it goes.
 Before there is a pull request, or without a working `gh`, the row looks as usual; `--json` says why
 GitHub could not be read (`pull_request_error`).
