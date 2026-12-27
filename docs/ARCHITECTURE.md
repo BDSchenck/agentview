@@ -561,7 +561,7 @@ of its own, without that option, and nothing about the hooks is in the environme
 
 | Event | Prints |
 |---|---|
-| `SessionStart` (`startup`, `resume`, `compact`) | "Reconcile before acting; these notes may be stale." and `~/.agentview/now.md`, which Claude Code adds to the context. Nothing if the file is missing or blank. |
+| `SessionStart` (`startup`, `resume`, `clear`, `compact`) | "Reconcile before acting; these notes may be stale." and `~/.agentview/now.md`, which Claude Code adds to the context. Nothing if the file is missing or blank. |
 | `PreCompact` | What the summary has to keep, which Claude Code adds to its instructions for the compaction. |
 
 Both run `python -I notes.py`, in Claude Code's exec form: no shell, and in isolated mode, so that no module

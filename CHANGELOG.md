@@ -52,8 +52,8 @@
   of reviewing it itself, and then shows you each example of the brief working.
 - It keeps its place through a compaction, a crash or a restart. It writes its open work to
   `~/.agentview/now.md`, and its own session has two hooks, given on its command line and not in your
-  settings: one shows it that file when it starts, resumes or has been compacted, the other says what a
-  compaction has to keep.
+  settings: one shows it that file when it starts, resumes, or has been cleared or compacted, the other says
+  what a compaction has to keep.
 - It fits the process to the size of the work, and if you allow Codex, uses it for tests, audits and work
   that a builder has failed at.
 - `agentview manager --continue` reopens the directory's last conversation, and goes on by itself if work was

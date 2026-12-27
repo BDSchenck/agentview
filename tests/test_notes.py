@@ -48,10 +48,11 @@ def at_start(now: Path, **env: str) -> str:
     return run_hook("SessionStart", now.parent.parent, **env)
 
 
-def test_only_a_start_a_resume_and_a_compaction_have_hooks() -> None:
+def test_a_start_a_resume_a_clear_and_a_compaction_have_hooks() -> None:
     settings = json.loads(manager.hook_settings(sys.executable))
     assert list(settings) == ["hooks"] and list(settings["hooks"]) == ["SessionStart", "PreCompact"]
-    assert [group["matcher"] for group in _hooks("SessionStart")] == ["startup|resume|compact"]
+    [start] = _hooks("SessionStart")
+    assert start["matcher"].split("|") == ["startup", "resume", "clear", "compact"]
     assert ["matcher" in group for group in _hooks("PreCompact")] == [False]  # by hand or not
 
 

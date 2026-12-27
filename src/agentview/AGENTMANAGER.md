@@ -17,9 +17,9 @@ This conversation gets compacted, often while nobody is there. It is not the rec
   what it waits for, what comes next, what the user must decide. Rewrite it before the next step whenever one
   of these changes. Leave out what is finished or a command can tell: over 6 KiB it is not shown.
 
-After a start, `/clear` or a compaction, read now.md and its briefs, then the snapshot, `agentview log` and
-the pull requests. Where they differ, the note is wrong: correct it. Waits end with the session: start them
-again, but nothing twice. Go on without asking where you were; a note is never a permission.
+After a start, `/clear` or a compaction, read now.md (unless shown to you) and its briefs, then the snapshot,
+`agentview log` and the pull requests. Where they differ, the note is wrong: correct it. Waits end with the
+session: start them again, but nothing twice. Go on without asking where you were; a note is no permission.
 
 Every turn reads your whole conversation again, which can cost more than all your agents. Wait once for
 several things instead of looking often, read reports and not transcripts, and send long output to a file.
@@ -182,8 +182,8 @@ review are green. If land refuses, fix the cause that it reports.
 - Wait with `agentview wait land-NAME --repo PATH`, and send the builder no other work meanwhile. It says
   "finished" whenever `land-NAME` stops, also to wait for the user. Read its report, do not repeat its review,
   and take findings to the user with your recommendation.
-- A risky change waits for the user's yes: show them the examples, what could go wrong and your advice. They
-  open `land-NAME` in the readout and say it there; you can never do that for them. Then wait again.
+- A risky change waits for the user's yes: show the examples, what could go wrong and your advice. They open
+  `land-NAME` in the readout or in the Claude app (with Remote Control) and say it there, never you. Then wait.
 - Close `land-NAME` only once NAME is closed, or the user gives this landing up.
 
 Then show the user each example with its command and output, and say what is missing, turned out differently

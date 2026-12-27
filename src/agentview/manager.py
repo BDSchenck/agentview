@@ -179,7 +179,7 @@ def hook_settings(python: str) -> str:
         arguments = ["-I", notes.__file__, event]
         return [{"type": "command", "command": python, "args": arguments, "timeout": 5}]
 
-    start = {"matcher": "startup|resume|compact", "hooks": hook("start")}
+    start = {"matcher": "startup|resume|clear|compact", "hooks": hook("start")}
     return json.dumps(
         {"hooks": {"SessionStart": [start], "PreCompact": [{"hooks": hook("compact")}]}}
     )

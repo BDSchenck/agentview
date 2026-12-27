@@ -70,7 +70,7 @@ def has_open_work() -> bool:
 
 
 def at_start() -> str:
-    """What the session gets when it starts, resumes or has been compacted."""
+    """What the session gets when it starts, resumes, or has been cleared or compacted."""
     try:
         text = read()
     except Exception as exc:  # a hook must not fail, so it says what is wrong

@@ -112,9 +112,10 @@ agentmanager is told to keep what matters in files that only it writes: a brief 
 `agentview manager` gives its session two hooks for this. They are on that session's command line, not in
 your settings, so your other sessions do not have them, nor do the agents that it starts.
 
-- **When it starts, resumes or has been compacted** (`SessionStart`), it gets the line "Reconcile before
-  acting; these notes may be stale." and the content of `now.md`. Without that file it gets nothing. If the
-  file cannot be read or is over 6 KiB, it gets one line that says so and where else to look.
+- **When it starts, resumes, or has been cleared or compacted** (`SessionStart`), it gets the line
+  "Reconcile before acting; these notes may be stale." and the content of `now.md`. Without that file it
+  gets nothing. If the file cannot be read or is over 6 KiB, it gets one line that says so and where else to
+  look.
 - **Before a compaction** (`PreCompact`), it gets a short instruction on what the summary has to keep.
   Claude Code shows you that text when it is done.
 
@@ -122,7 +123,7 @@ After `agentview manager --continue`, agentmanager goes on with the work in `now
 message, unless its last conversation is still open elsewhere. If there is no conversation to reopen, it
 goes on in a new one, which is not red in Claude Code until you type `/color red`. To have it forget its
 open work, delete `now.md` or empty it. When a piece of work is done, `/clear` starts a fresh conversation at
-little cost; the hooks print nothing then, and it reads the files itself.
+little cost; agentmanager is shown `now.md` again, and reads the briefs it needs.
 
 ### Permissions
 
