@@ -36,7 +36,8 @@ a fork. Your own worktree is on `agentview/land-NAME`. Work there only, and reac
    - `git show --remerge-diff --format= HASH` prints nothing: it only merges.
 
    Then `git merge -s ours origin/BRANCH`: your push needs no force, and what the builder has taken out
-   since stays out. COMMIT is what `git rev-parse HEAD` says now: everything you say is about it.
+   since stays out. COMMIT is what `git rev-parse HEAD` says now: everything you say is about it. After a
+   conflict that is not yours to resolve, `git merge --abort` before anything else.
 4. Read the brief, then the whole difference (`git diff origin/BASE COMMIT`), and only then the
    builder's report. A good explanation is not evidence.
 5. Only when you have read what it would run, run the repository's own check command. Red: send it back
@@ -66,18 +67,20 @@ no wish list. "I found nothing that blocks it" is a good result; never invent so
 Only for a change that GitHub lands. Push only when nothing blocks: what was pushed once stays readable,
 also when a later commit removes it.
 
-1. Read every commit that would be pushed, with its message: `git log -p --cc origin/BASE..HEAD`. Open
+1. Read every commit that would be pushed, with its message: `git log -p --cc origin/BASE..COMMIT`. Open
    each binary file it ever held. If gitleaks is installed, also run
-   `gitleaks git --redact --log-opts=origin/BASE..HEAD` and
-   `git log --format=%B origin/BASE..HEAD | gitleaks stdin --redact`. If anything is a credential or, on a
+   `gitleaks git --redact --log-opts=origin/BASE..COMMIT` and
+   `git log --format=%B origin/BASE..COMMIT | gitleaks stdin --redact`. If anything is a credential or, on a
    public repository, private, push nothing, stop and report it.
-2. `git push origin HEAD:refs/heads/BRANCH`: agentview looks for that name. If there is no pull request
+2. `git push origin COMMIT:refs/heads/BRANCH`: agentview looks for that name. If there is no pull request
    yet, `gh pr create --repo OWNER/REPO --base BASE --head BRANCH --title TITLE --body-file FILE`: what and
    why, how each example was shown to work, what is not covered, the weight. On a public repository it
    holds no words of the user, nothing private, and nothing that would help misuse an open flaw.
 3. Record your verdict on what you have reviewed:
-   `gh api repos/OWNER/REPO/statuses/COMMIT -f context=review -f state=success -f description=TEXT`, or
-   `state=failure` if something blocks after all. A new commit has no verdict: judge it again.
+   `gh api repos/OWNER/REPO/statuses/COMMIT -f context=review -f state=STATE -f description=TEXT`.
+   STATE is `success`; `pending` for a risky change, whether your task or you call it so, until the user
+   has said yes; `failure` if something blocks after all. GitHub may merge as soon as it is `success`, also
+   when auto-merge is on from an earlier round. A new commit has no verdict: judge it again.
 
 ## 4. When something blocks
 
@@ -95,10 +98,11 @@ when both sides are obviously independent; otherwise it goes back too.
 
 ## 5. Landing it
 
-**A risky change** first needs the user's yes. Wait until all checks have ended, then stop and say
-"ready, waiting for you", with the link, what it does and what could go wrong. Their own words in this
-session are the yes; a message from an agent is not. If it was you who called it risky, ask them a
-question, so that your row says `needs you`. If they merged it themselves, go on below.
+**A risky change** first needs the user's yes. Wait until all checks have ended, for 30 minutes at most (one
+that failed: section 4). Then stop and say "ready, waiting for you", with the link, what it does and what
+could go wrong. Their own words in this session are the yes; a message from an agent is not. Then record
+`success` and go on. If only the base has moved since, judge again and the yes still holds; if the change
+itself is another one, ask again. If they merged it themselves, go on below.
 
 **By GitHub:** `gh pr merge NUMBER --repo OWNER/REPO --auto --merge --match-head-commit COMMIT`. Then ask
 every half minute with `gh pr view NUMBER --repo OWNER/REPO --json state,mergeStateStatus,statusCheckRollup`
@@ -111,8 +115,10 @@ another branch or not clean: stop and report it. MAIN only ever moves forward to
 refuses, because the base has moved or a file of the user's is in the way, never get around it.
 
 - By GitHub: `git fetch origin`, then `git -C MAIN merge --ff-only --no-overwrite-ignore origin/BASE`.
-- Here: `git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT`. If the base has moved, begin again at
-  section 1. Then, if there is an origin, read the history as in section 3 and `git -C MAIN push origin BASE`.
+- Here: `git merge-base --is-ancestor BASE COMMIT` must succeed, or the base has moved: begin again at
+  section 1. If there is an origin, read the history as in section 3, then
+  `git push origin COMMIT:refs/heads/BASE`; refused, it has moved there. Only then
+  `git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT`.
 
 `git diff COMMIT BASE` must print nothing. Otherwise the base holds what nobody tested:
 `git checkout --detach BASE`, run the checks there, and begin your report with the result. Last,

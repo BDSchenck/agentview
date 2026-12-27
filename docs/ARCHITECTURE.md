@@ -265,7 +265,8 @@ anybody can give its branch the same name.
 | `changes_requested` | the commit status `review` failed |
 | `checks_failed` | any other status or check run failed, was cancelled or timed out |
 | `checks_running` | any has not ended, or ended in a way this version does not know |
-| `needs_your_ok`, `ready_to_merge` | `review` succeeded, a check has passed, `mergeStateStatus` is `CLEAN` or `HAS_HOOKS`, and the builder is neither at work nor has uncommitted work; the first for a risky change |
+| `ready_to_merge` | `review` succeeded, a check has passed, `mergeStateStatus` is `CLEAN` or `HAS_HOOKS`, and the builder is neither at work nor has uncommitted work |
+| `needs_your_ok` | the same, but `review` is pending: the land agent has judged the change and waits for the user's yes. `BLOCKED` and `UNSTABLE` count too, since the pending review causes them |
 | `in_review` | anything else |
 
 Of several runs of a check, by workflow and name, only the newest counts, and a skipped one does not. GitHub lists the statuses of
@@ -332,7 +333,7 @@ For background agents, `job_state` is Claude Code's own `working`, `blocked`, `d
 `outcome_text` says it in words. `result` is set only when the agent is not working. An ended agent
 that is still listed has `status` and `liveness` `dead`; read `outcome` to see how it ended.
 `pull_request` is set on the builder of a change that is being landed: `state` is one of those
-[above](#pull-requests), `checks` is `running`, `failed` or `passed`, `review` is `failed` or `passed`,
+[above](#pull-requests), `checks` is `running`, `failed` or `passed`, `review` is `failed`, `passed` or `waiting`,
 `commit` is the head they are about and `read_at` when GitHub was asked. `pull_request_error` says why the
 last question has no answer; when both are `null`, there is no open pull request. All of these, and a worktree's
 `unmerged` and `merged`, are `null` when they do not apply or are not known. `color` is one of the

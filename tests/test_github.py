@@ -27,10 +27,11 @@ from conftest import ESC, NOW, commit_file, git, init_repo, make_agent, make_sna
 from fakegh import URL, FakeGitHub, check, commit_id, status
 from rig import Rig
 
-API = Change("api", Path("/r/harbor"), "agentview/api", "main", "normal")
-RISKY = Change("api", Path("/r/harbor"), "agentview/api", "main", "risky")
+API = Change("api", Path("/r/harbor"), "agentview/api", "main")
 OK = status("SUCCESS")
+WAITS = status("PENDING")  # reviewed, and it needs the user's yes
 GREEN = [check(), check(conclusion="SKIPPED", name="docs"), OK]
+ASKS = [check(), WAITS]
 
 
 def fits(cwd: Path, *args: str) -> bytes:
@@ -53,7 +54,7 @@ def pull(fake: FakeGitHub, change: Change = API):  # type: ignore[no-untyped-def
     [
         ([], "in_review", None, None),
         ([check()], "in_review", "passed", None),
-        ([check(), status("PENDING")], "in_review", "passed", None),
+        (ASKS, "needs_your_ok", "passed", "waiting"),
         ([check(), check("IN_PROGRESS", "")], "checks_running", "running", None),
         ([check(), check("QUEUED", ""), status("SUCCESS")], "checks_running", "running", "passed"),
         ([status("PENDING", "ci/build"), status("SUCCESS")], "checks_running", "running", "passed"),
@@ -112,11 +113,15 @@ def test_every_state(rollup, state: str, checks: str | None, review: str | None)
 
 @pytest.mark.parametrize(
     ("rollup", "state"),
-    [(GREEN, "needs_your_ok"), ([check()], "in_review"), ([check("QUEUED", "")], "checks_running"),
-     ([check(), status("FAILURE")], "changes_requested")],
+    [(ASKS, "needs_your_ok"), ([check("QUEUED", ""), WAITS], "checks_running"),
+     ([check(conclusion="FAILURE"), WAITS], "checks_failed"), (GREEN, "ready_to_merge")],
 )  # fmt: skip
-def test_a_risky_change_needs_the_user_only_once_everything_passed(rollup, state: str) -> None:  # type: ignore[no-untyped-def]
-    assert pull(FakeGitHub(on={commit_id(1): rollup}), RISKY).state == state
+def test_a_change_needs_the_user_only_once_everything_else_passed(rollup, state: str) -> None:  # type: ignore[no-untyped-def]
+    # A rule that requires the review blocks the merge until the user has said yes.
+    assert pull(FakeGitHub(on={commit_id(1): rollup}, merge_state="BLOCKED")).state == (
+        "in_review" if state == "ready_to_merge" else state
+    )
+    assert pull(FakeGitHub(on={commit_id(1): rollup})).state == state
 
 
 @pytest.mark.parametrize(
@@ -124,9 +129,12 @@ def test_a_risky_change_needs_the_user_only_once_everything_passed(rollup, state
 )
 def test_nothing_is_called_ready_that_github_would_not_merge(merge_state: str | None) -> None:
     fake = FakeGitHub(on={commit_id(1): GREEN}, merge_state=merge_state)  # type: ignore[arg-type]
-    assert pull(fake).state == pull(fake, RISKY).state == "in_review"
+    assert pull(fake).state == "in_review"
+    fake.on = {commit_id(1): ASKS}
+    asks = merge_state in ("BLOCKED", "UNSTABLE")  # by the review that waits
+    assert pull(fake).state == ("needs_your_ok" if asks else "in_review")
     fake.merge_state = "HAS_HOOKS"
-    assert (pull(fake).state, pull(fake, RISKY).state) == ("ready_to_merge", "needs_your_ok")
+    assert pull(fake).state == "needs_your_ok"
 
 
 def test_a_verdict_counts_only_for_the_head_commit() -> None:
@@ -196,8 +204,8 @@ def test_nothing_is_asked_without_a_landing() -> None:
 
 def test_each_repository_is_asked_at_most_once_a_minute() -> None:
     fake = FakeGitHub()
-    orbit = Change("web", Path("/r/orbit"), "agentview/web", "main", "tiny")
-    docs = Change("docs", API.repo, "agentview/docs", "main", "tiny")
+    orbit = Change("web", Path("/r/orbit"), "agentview/web", "main")
+    docs = Change("docs", API.repo, "agentview/docs", "main")
     changes = [API, orbit]
     read = reading(lambda: changes, fake)
     for _ in range(59):
@@ -289,7 +297,7 @@ def fork(tmp_path: Path, git_env: None) -> Change:
     repo = init_repo(tmp_path / "harbor")
     git(repo, "remote", "add", "origin", "git@github.com:me/harbor.git")
     git(repo, "remote", "add", "upstream", "https://github.com/them/harbor.git")
-    return Change("api", repo, "agentview/api", "main", "normal")
+    return Change("api", repo, "agentview/api", "main")
 
 
 def test_gh_is_asked_about_one_branch_of_origins_repository(
@@ -449,11 +457,11 @@ def test_the_watch_loop_shows_a_frame_while_github_is_still_silent(
 
 def test_code_that_the_pull_request_does_not_hold_is_never_ready(rig: Rig) -> None:
     landing = Landing(rig, "risky")
-    landing.says(*GREEN)
+    landing.says(*ASKS)
     assert landing.api().pull_request.state == "needs_your_ok"
     commit_file(rig.worker, "health.py", "OK = 204\n", "Better")  # after the review
     found = landing.api().pull_request
-    assert found.state == "in_review" and (found.checks, found.review) == ("passed", "passed")
+    assert found.state == "in_review" and (found.checks, found.review) == ("passed", "waiting")
     # gitmanager takes the branch as it is now, and merges the base and what it had pushed into it.
     own, pushed = rig.repo.parent / "harbor-land-api", landing.github.head
     commit_file(rig.repo, "docs.md", "x\n", "Something else")
@@ -461,21 +469,21 @@ def test_code_that_the_pull_request_does_not_hold_is_never_ready(rig: Rig) -> No
     git(own, "merge", "-q", "--no-edit", "main")
     git(own, "merge", "-q", "--no-edit", "-s", "ours", pushed)
     landing.github.head = git(own, "rev-parse", "HEAD")
-    landing.says(*GREEN)
+    landing.says(*ASKS)
     assert landing.api().pull_request.state == "needs_your_ok"
     git(rig.worker, "reset", "-q", "--hard", "HEAD~1")  # the builder takes "Better" back
     assert landing.api().pull_request.state == "in_review"
     git(rig.worker, "reset", "-q", "--hard", "HEAD@{1}")
     assert landing.api().pull_request.state == "needs_your_ok"
     landing.github.head = commit_id(1)  # pushed from elsewhere, and never fetched
-    landing.says(*GREEN)
+    landing.says(*ASKS)
     assert landing.api().pull_request.state == "in_review"
 
 
 @pytest.mark.parametrize("change", ["busy", "uncommitted"])
 def test_a_builder_that_is_changing_something_comes_first(rig: Rig, change: str) -> None:
     landing = Landing(rig, "risky")
-    landing.says(*GREEN)
+    landing.says(*ASKS)
     if change == "busy":
         rig.fake.set_status("00000001", "busy")
     else:
@@ -491,14 +499,14 @@ def test_a_builder_that_is_changing_something_comes_first(rig: Rig, change: str)
 @pytest.mark.parametrize("weight", ["normal", "risky"])
 def test_checks_that_have_not_begun_are_not_taken_for_passed(rig: Rig, weight: str) -> None:
     commit_file(rig.repo, ".github/workflows/ci.yml", "on: pull_request\n", "Add CI")
-    landing = Landing(rig, weight)
-    landing.says(OK)
+    landing, verdict = Landing(rig, weight), WAITS if weight == "risky" else OK
+    landing.says(verdict)
     assert landing.api().pull_request.state == "in_review"
-    landing.says(OK, check("QUEUED", ""))
+    landing.says(verdict, check("QUEUED", ""))
     assert landing.api().pull_request.state == "checks_running"
-    landing.says(OK, check(conclusion="SKIPPED"))  # nothing was tested
+    landing.says(verdict, check(conclusion="SKIPPED"))  # nothing was tested
     assert landing.api().pull_request.state == "in_review"
-    landing.says(OK, check(), check(name="docs", conclusion="SKIPPED"))
+    landing.says(verdict, check(), check(name="docs", conclusion="SKIPPED"))
     ready = "needs_your_ok" if weight == "risky" else "ready_to_merge"
     assert landing.api().pull_request.state == ready
 
@@ -529,8 +537,8 @@ def test_a_landing_is_not_mixed_up_with_another_repositorys(rig: Rig, tmp_path: 
     commit_file(other.worker, "x.py", "x = 1\n", "Add x")
     assert [c.repo for c in changes_landing(rig.store)] == [rig.repo]
     assert other.land(weight="risky").error is None
-    found = {(c.repo, c.session_id[:8], c.weight) for c in changes_landing(rig.store)}
-    assert found == {(rig.repo, "00000001", "normal"), (other.repo, "0000000b", "risky")}
+    found = {(c.repo, c.session_id[:8]) for c in changes_landing(rig.store)}
+    assert found == {(rig.repo, "00000001"), (other.repo, "0000000b")}
 
 
 def test_agents_without_a_landing_cause_no_question(rig: Rig) -> None:
@@ -539,12 +547,12 @@ def test_agents_without_a_landing_cause_no_question(rig: Rig) -> None:
     assert changes_landing(rig.store) == []
     assert rig.land().error is None
     (rig.store.directory / "broken.json").write_text("{")  # passed over, not a crash
-    assert [c.weight for c in changes_landing(rig.store)] == ["normal"]
+    assert [c.branch for c in changes_landing(rig.store)] == ["agentview/api"]
 
 
 def test_a_risky_change_that_passed_is_counted_as_needing_the_user(rig: Rig) -> None:
     landing = Landing(rig, "risky")
-    landing.says(*GREEN)
+    landing.says(*ASKS)
     snap = landing.snapshot()
     assert snap.agents[0].name == "api" and attention(snap.agents[0]) == "needs_you"
     text = plain(render_snapshot(snap, width=120), 120)
@@ -593,7 +601,7 @@ WORDS = {
     "checks_failed": ([check(conclusion="FAILURE")], API, "checks failed"),
     "changes_requested": ([check(), status("FAILURE")], API, "changes requested"),
     "ready_to_merge": (GREEN, API, "ready to merge"),
-    "needs_your_ok": (GREEN, RISKY, "needs your OK"),
+    "needs_your_ok": (ASKS, API, "needs your OK"),
 }
 
 
@@ -640,7 +648,7 @@ def test_what_the_agent_does_itself_comes_first() -> None:
 
 def test_a_change_that_needs_the_user_keeps_its_link_when_space_is_short() -> None:
     agents = [make_agent(id=f"w{i}", name=f"w{i}", latest_prompt="x") for i in range(3)]
-    found = pull(FakeGitHub(on={commit_id(1): GREEN}), RISKY)
+    found = pull(FakeGitHub(on={commit_id(1): ASKS}))
     ready = make_agent(
         status="idle", outcome="ready_to_review", outcome_text="", task="t", result="r",
         pull_request=found,

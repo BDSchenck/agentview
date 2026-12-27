@@ -334,7 +334,7 @@ def changes_landing(store: ManagedStore) -> list[Change]:
                 and builder.session_id is not None
             ):
                 where = builder.repo, builder.branch, builder.base
-                changes.append(Change(builder.session_id, *where, landing.weight))
+                changes.append(Change(builder.session_id, *where))
     return changes
 
 

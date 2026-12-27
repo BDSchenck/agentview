@@ -178,7 +178,7 @@ request, read once a minute:
 | `checks running`, `checks failed` | the repository's own checks |
 | `changes requested` | the `review` status failed |
 | `ready to merge` | everything passed, and GitHub would merge it |
-| `needs your OK` | the same, and the change is risky |
+| `needs your OK` | everything else passed, and the change is risky: open `land-api` and say yes |
 
 An answer older than five minutes shows its age (`7m old: checks running`), and after an hour it goes.
 Before there is a pull request, or without a working `gh`, the row looks as usual; `--json` says why

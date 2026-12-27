@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from agentview.model import PullRequest, PullState, Weight
+from agentview.model import PullRequest, PullState, Verdict
 from agentview.sources.git import GitReader, git_environment
 from agentview.sources.programs import ProgramError, json_list, output_of
 
@@ -38,6 +38,13 @@ FIELDS = "number,url,headRefOid,isCrossRepository,mergeStateStatus,statusCheckRo
 # As gh's own `pr checks` sorts them; whatever is in neither has not ended.
 _PASSED = frozenset({"SUCCESS", "NEUTRAL"})
 _FAILED = frozenset({"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"})
+# What GitHub says of a pull request that is up to date and has no conflict. While the review waits for
+# the user, a rule that requires it blocks the merge, or it counts as one check that has not passed.
+_MERGEABLE = {
+    "passed": ("CLEAN", "HAS_HOOKS"),
+    "waiting": ("CLEAN", "HAS_HOOKS", "BLOCKED", "UNSTABLE"),
+}
+_REVIEW: dict[str, Verdict] = {"passed": "passed", "failed": "failed", "running": "waiting"}
 _COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _HOST = r"([A-Za-z0-9][\w.-]+)"
 _REMOTE = (
@@ -56,7 +63,6 @@ class Change:
     repo: Path  # the main checkout
     branch: str
     base: str
-    weight: Weight
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,12 +216,10 @@ def _pull_request(
             state = "checks_failed"
         elif checks == "running":
             state = "checks_running"
-        elif (
-            review == "passed"
-            and row.get("mergeStateStatus") in ("CLEAN", "HAS_HOOKS")
-            and (checks == "passed" or _has_no_workflows(change, commit, git))
+        elif row.get("mergeStateStatus") in _MERGEABLE.get(review or "", ()) and (
+            checks == "passed" or _has_no_workflows(change, commit, git)
         ):
-            state = "needs_your_ok" if change.weight == "risky" else "ready_to_merge"
+            state = "ready_to_merge" if review == "passed" else "needs_your_ok"
         else:
             state = "in_review"
         return PullRequest(number, url, state, checks, review, commit, read_at)
@@ -239,15 +243,15 @@ def _is_the_branch(change: Change, commit: str, git: Git) -> bool:
 
 def _verdicts(
     rollup: Any,
-) -> tuple[Literal["running", "failed", "passed"] | None, Literal["failed", "passed"] | None]:
-    """The checks taken together, and the review. GitHub lists those of the pull request's head
-    commit only, so a verdict on an earlier commit is not among them."""
-    review: Literal["failed", "passed"] | None = None
+) -> tuple[Literal["running", "failed", "passed"] | None, Verdict | None]:
+    """The checks taken together, and the review, which waits for the user while it is pending. GitHub
+    lists those of the pull request's head commit only, so an earlier commit's are not among them."""
+    review: Verdict | None = None
     results = set()
     for entry in _newest(rollup if isinstance(rollup, list) else []):
         result = _result(entry) if isinstance(entry, dict) else "running"
         if isinstance(entry, dict) and entry.get("context") == REVIEW:  # check runs have a "name"
-            review = result if result in ("failed", "passed") else None
+            review = _REVIEW.get(result)
         else:
             results.add(result)
     for checks in ("failed", "running", "passed"):

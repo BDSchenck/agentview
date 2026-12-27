@@ -125,6 +125,10 @@ class Subagent:
     last_activity_at: datetime | None
 
 
+# "waiting": reviewed, and nothing blocks it, but it needs the user's yes.
+Verdict = Literal["failed", "passed", "waiting"]
+
+
 @dataclass(frozen=True, slots=True)
 class PullRequest:
     """What GitHub said at ``read_at`` about an agent's change while ``agentview land`` has it."""
@@ -133,7 +137,7 @@ class PullRequest:
     url: str
     state: PullState
     checks: Literal["running", "failed", "passed"] | None  # None: GitHub has none for ``commit``
-    review: Literal["failed", "passed"] | None  # the status "review" of ``commit``; None: not yet
+    review: Verdict | None  # the status "review" of ``commit``; None: not yet
     commit: str  # the pull request's head
     read_at: datetime
 

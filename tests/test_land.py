@@ -384,7 +384,7 @@ class Order:
 
     def push(self) -> None:
         """Section 3, once the commits have been read."""
-        self.run("git push origin HEAD:refs/heads/BRANCH")
+        self.run("git push origin COMMIT:refs/heads/BRANCH")
 
     def check_main(self) -> None:
         said = self.run("git -C MAIN status --short --branch").splitlines()
@@ -495,7 +495,7 @@ def test_what_would_be_pushed_is_read_with_its_history(order: Order, hidden_in: 
     commit_file(rig.worker, "conf.py", "TOKEN = env()\n", "Clean up")
     order.look()
     assert token not in order.run("git diff origin/BASE COMMIT")
-    assert token in order.run("git log -p --cc origin/BASE..HEAD")
+    assert token in order.run("git log -p --cc origin/BASE..COMMIT")
     if hidden_in == "commit" and shutil.which("gitleaks"):
         found = subprocess.run(
             ["gitleaks", "git", "--redact", "--log-opts=origin/main..HEAD"],
@@ -506,7 +506,7 @@ def test_what_would_be_pushed_is_read_with_its_history(order: Order, hidden_in: 
     git(rig.worker, "reset", "-q", "--hard", "main")
     commit_file(rig.worker, "conf.py", "TOKEN = env()\n", "Add conf")
     order.look()
-    assert token not in order.run("git log -p --cc origin/BASE..HEAD")
+    assert token not in order.run("git log -p --cc origin/BASE..COMMIT")
     order.push()
 
 
@@ -698,12 +698,35 @@ def test_the_whole_order_without_github(cli_rig: Rig) -> None:
     assert not order.works("git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT")
     order._run("git merge BASE")
     order.values["COMMIT"] = order.run("git rev-parse HEAD")
+    order.run("git merge-base --is-ancestor BASE COMMIT")
     order.run("git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT")
     assert order.run("git diff COMMIT BASE") == ""
     assert order.run("agentview close NAME --repo MAIN --merged-into BASE --json") == "0"
     order.leave()
     closed(order)
     assert rig.branches() == ["main"]
+
+
+def test_a_private_repository_gets_only_what_was_tested(order: Order) -> None:
+    """Without rules on GitHub, after a pause in which the user said yes."""
+    rig, github = order.rig, order.github
+    assert github is not None
+    order.look()
+    order.leave()  # its own branch is checked out again, but COMMIT is what it judged
+    assert "Add health" in order.run("git log -p --cc origin/BASE..COMMIT")
+    commit_file(rig.repo, "late.md", "x\n", "Not pushed, and not tested")
+    assert not order.works("git merge-base --is-ancestor BASE COMMIT")
+    git(rig.repo, "reset", "-q", "--hard", "HEAD~1")
+    order.someone_pushes()
+    assert not order.works("git push origin COMMIT:refs/heads/BASE")
+    assert git(rig.repo, "log", "-1", "--format=%s") != "Add health"  # the main checkout waits
+    order.look()  # nothing stands in the way of another try
+    assert order.works("git merge-base --is-ancestor BASE COMMIT")
+    order.run("git push origin COMMIT:refs/heads/BASE")
+    order.run("git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT")
+    git(github, "fetch", "-q")
+    assert git(github, "rev-parse", "origin/main") == order.values["COMMIT"]
+    assert order.run("git diff COMMIT BASE") == ""
 
 
 def test_a_land_agent_that_goes_into_the_builders_worktree_blocks_its_close(order: Order) -> None:
