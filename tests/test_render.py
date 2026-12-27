@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -17,7 +18,7 @@ from agentview.render import (
     render_snapshot,
     shorten_home,
 )
-from conftest import NOW
+from conftest import ESC, NOW
 
 
 def worktree(label: str, **kw) -> Worktree:
@@ -431,3 +432,126 @@ def test_codex_agents_are_marked_at_every_width(width: int) -> None:
     (row,) = [line for line in text.splitlines() if line.startswith("● a-long")]
     assert " codex " in row
     assert text.count("codex") == 1
+
+
+def hostile_snapshot() -> Snapshot:
+    wt = Worktree(
+        id="/r/x",
+        repo_id="/r/.git",
+        path=Path("/r/x"),
+        label=f"wt{ESC}",
+        branch=f"feat{ESC}",
+        head_sha="abcdef1234567",
+        is_main=False,
+        is_bare=False,
+        is_detached=False,
+        is_prunable=False,
+        ahead=1,
+        behind=0,
+        added=1,
+        deleted=0,
+        changed=0,
+        untracked=0,
+        last_commit_at=NOW,
+        agent_ids=("a",),
+        shared=False,
+        stale=False,
+    )
+    agent = Agent(
+        id="a",
+        pid=1,
+        name=f"name{ESC}",
+        color="blue",
+        kind="interactive",
+        liveness="alive",
+        status="busy",
+        status_text=f"running Evil{ESC}",
+        status_since=NOW,
+        waiting_for=None,
+        cwd=Path(f"/elsewhere/dir{ESC}"),
+        repo_id=None,
+        worktree_id=None,
+        latest_prompt=None,
+        latest_prompt_at=None,
+        last_activity_at=NOW,
+        started_at=NOW,
+        subagents=(),
+    )
+    activity = (
+        Activity(
+            "1", "a", None, NOW, "n", "blue", f"Tool{ESC}", f"/f{ESC}", "file", None, None, None
+        ),
+        Activity(
+            "2", "a", None, NOW, "n", "blue", "Read", "/r/x/f", "file", "/r/.git", "/r/x", f"f{ESC}"
+        ),
+    )
+    repo = Repo("/r/.git", Path("/r"), f"repo{ESC}", "#60a5fa", f"main{ESC}", (wt,))
+    return Snapshot(
+        1, NOW, False, (agent,), activity, (repo,), Today(date(2026, 1, 15), 1, 0, 0, 0), (ESC,)
+    )
+
+
+@pytest.mark.parametrize("width", [110, 70, 50])
+def test_no_escape_sequence_reaches_the_terminal(width: int) -> None:
+    # color_system=None: any ESC in the output could only have come from the data.
+    console = Console(width=width, record=True, file=io.StringIO(), color_system=None)
+    console.print(render_snapshot(hostile_snapshot(), width=width))
+    out = console.export_text()
+    assert "\x1b" not in out and "\x07" not in out
+    assert "pwned" not in out  # the whole OSC sequence goes, payload included
+    assert "name" in out and "repo" in out  # the surrounding text survives
+
+
+def test_unpaired_surrogates_are_safe(claude_home: Path, capsys) -> None:
+    from agentview.cli import _print_json
+    from agentview.paths import sanitize_display
+
+    assert sanitize_display("a\ud800b") == "a\ufffdb"
+    snap = replace(hostile_snapshot(), notices=("lone \ud800 surrogate",))
+    _print_json(snap)
+    out = capsys.readouterr().out
+    assert json.loads(out)["notices"] == ["lone \ud800 surrogate"]
+    assert out.isascii()
+
+
+def test_huge_token_counts_render() -> None:
+    from agentview.render import format_count
+
+    assert format_count(10**400).endswith("m")
+    assert [format_count(v) for v in (999, 1_000, 44_100, 999_949, 2_500_000)] == [
+        "999",
+        "1k",
+        "44.1k",
+        "999.9k",
+        "2.5m",
+    ]
+
+
+def _lines(snapshot: Snapshot, width: int, height: int) -> list[str]:
+    console = Console(width=width, record=True, file=io.StringIO(), color_system=None)
+    console.print(render_snapshot(snapshot, width=width, height=height, watch=True))
+    return console.export_text().rstrip("\n").splitlines()
+
+
+def _busy_snapshot(notices: tuple[str, ...] = ()) -> Snapshot:
+    base = hostile_snapshot()
+    template = base.repos[0].worktrees[0]
+    worktrees = tuple(replace(template, id=f"/r/w{i}", label=f"w{i}") for i in range(12))
+    repo = Repo("/r/.git", Path("/r"), "big", "#60a5fa", "main", worktrees)
+    agents = tuple(replace(base.agents[0], id=f"a{i}") for i in range(10))
+    return replace(base, agents=agents, activity=base.activity * 10, repos=(repo,), notices=notices)
+
+
+EMPTY = Snapshot(1, NOW, False, (), (), (), Today(date(2026, 1, 15), 0, 0, 0, 0), ())
+
+
+@pytest.mark.parametrize("height", range(12, 41))
+@pytest.mark.parametrize(
+    "snap",
+    [EMPTY, replace(EMPTY, notices=("n",)), _busy_snapshot(), _busy_snapshot(("n",))],
+    ids=["empty", "empty-notice", "busy", "busy-notice"],
+)
+def test_output_never_exceeds_the_height(snap: Snapshot, height: int) -> None:
+    lines = _lines(snap, 100, height)
+    assert len(lines) <= height
+    assert not any("… 0 more" in line for line in lines)

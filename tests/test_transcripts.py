@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import timedelta
+from datetime import timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -15,8 +15,11 @@ from agentview.sources.transcripts import (
     is_test_command,
     iter_tail_records,
     parse_timestamp,
+    summarize_records,
 )
+from agentview.sources.usage import UsageLedger
 from conftest import (
+    ESC,
     NOW,
     iso,
     tool_result,
@@ -311,3 +314,165 @@ def test_first_prompt_is_read_once_from_the_head(
     assert fresh.first_prompt(path) is None and len(opened) == 1  # beyond the bound
     write_jsonl(path, [user_prompt("x")], mode="a")
     assert fresh.first_prompt(path) is None and len(opened) == 1  # nor looked for again
+
+
+DEEP = "[" * 100_000 + "]" * 100_000
+
+
+DEEP_SMALL = "[" * 30_000 + "]" * 30_000  # nested too deep, yet under the registry size cap
+
+
+def test_tool_names_are_sanitized_at_the_source() -> None:
+    records = [(0, tool_use(f"Evil{ESC}", {"x": "y"}))]
+    summary = summarize_records(records, None)
+    assert summary.tools[0].tool == "Evil"
+    assert "\x1b" not in (summary.doing or "")
+
+
+def test_malformed_records_are_skipped(tmp_path: Path) -> None:
+    records = [
+        (0, {"type": [], "message": {}}),
+        (1, {"type": {"a": 1}}),
+        (2, tool_use("Read", {"file_path": "/x"})),
+    ]
+    assert [t.tool for t in summarize_records(records, None).tools] == ["Read"]
+
+
+def test_deeply_nested_json_is_skipped(claude_home: Path) -> None:
+    sid = "00000000-0000-4000-8000-000000000001"
+    path = transcript_path(claude_home, "/w", sid)
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(DEEP + "\n")
+        fh.write(json.dumps(tool_use("Read", {})) + "\n")
+    assert [t.tool for t in TranscriptReader(claude_home).summarize(path).tools] == ["Read"]
+    assert UsageLedger(local_tz=timezone.utc).update([path], NOW).tool_calls == 1
+    (claude_home / "sessions" / "deep.json").write_text(DEEP_SMALL, encoding="utf-8")
+    from agentview.sources.sessions import SessionReader
+
+    records, notices = SessionReader(claude_home).read()
+    assert records == () and notices == ("skipped 1 unreadable session file(s)",)
+
+
+def test_finished_subagents_are_recent_but_not_running(claude_home: Path) -> None:
+    sid = "00000000-0000-4000-8000-000000000001"
+    parent = transcript_path(claude_home, "/w", sid)
+    write_jsonl(parent, [])
+    sub_dir = parent.parent / sid / "subagents"
+    sub_dir.mkdir(parents=True)
+    write_jsonl(sub_dir / "agent-a1.jsonl", [tool_use("Grep", {"pattern": "x"})])
+    (sub_dir / "agent-a1.meta.json").write_text(json.dumps({"finished": True}))
+    os.utime(sub_dir / "agent-a1.jsonl", (NOW.timestamp(), NOW.timestamp()))
+    from agentview.model import SessionRecord
+
+    record = SessionRecord(
+        sid, 1, Path("/w"), "/w", None, "interactive", "busy", None, None, None, None, "alive"
+    )
+    reader = TranscriptReader(claude_home)
+    ((sub, summary, running),) = reader.recent_subagents(record, parent, NOW)
+    assert not running and summary.tools[0].tool == "Grep"
+    assert reader.recent_subagents(record, parent, NOW + timedelta(hours=2)) == []
+
+
+def test_subagent_files_count_their_sidechain_records(claude_home: Path) -> None:
+    sid = "00000000-0000-4000-8000-000000000001"
+    parent = transcript_path(claude_home, "/w", sid)
+    side = tool_use("Grep", {"pattern": "x"}, tool_id="side", msg_id="side")
+    side["isSidechain"] = True
+    write_jsonl(parent, [side])  # in the parent, a sidechain record is not the session's own
+    child = parent.parent / sid / "subagents" / "agent-a1.jsonl"
+    sub_cwd = claude_home.parent / "sub"
+    child.parent.mkdir(parents=True)
+    record = tool_use("Grep", {"pattern": "y"}, tool_id="child", msg_id="child", cwd=str(sub_cwd))
+    record["isSidechain"] = True  # as Claude Code writes every record of a subagent file
+    write_jsonl(child, [record])
+    reader = TranscriptReader(claude_home)
+    assert reader.summarize(parent).tools == ()
+    summary = reader.summarize(child)
+    assert [t.tool for t in summary.tools] == ["Grep"]
+    assert summary.doing == "searching the code" and summary.latest_cwd == sub_cwd
+    ledger = UsageLedger(local_tz=timezone.utc)
+    ledger.update([parent, child], NOW)
+    assert ledger._streams[parent].tool_ids == set()
+    assert ledger._streams[child].tool_ids == {"child"}
+
+
+def test_unprobeable_exact_path_falls_back_to_search(
+    claude_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    from agentview.model import SessionRecord
+
+    sid = "00000000-0000-4000-8000-000000000001"
+    shortened = claude_home / "projects" / "shortened-slug"
+    shortened.mkdir()
+    (shortened / f"{sid}.jsonl").write_text(json.dumps(tool_use("Read", {})) + "\n")
+    original = Path.is_file
+
+    def is_file(self: Path) -> bool:
+        if "very-long" in str(self):
+            raise OSError(errno.ENAMETOOLONG, "File name too long")
+        return original(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    cwd = str(claude_home.parent / "very-long")
+    record = SessionRecord(
+        sid, 1, Path(cwd), cwd, None, "interactive", "busy", None, None, None, None, "alive"
+    )
+    assert TranscriptReader(claude_home).locate(record) == shortened / f"{sid}.jsonl"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symbolic links and pipes")
+def test_links_and_pipes_are_never_read_as_session_files(tmp_path: Path) -> None:
+    from agentview.sources.sessions import SessionReader
+    from agentview.sources.transcripts import (
+        TranscriptReader,
+        open_regular,
+        read_meta,
+        session_evidence,
+    )
+
+    real = tmp_path / "real.jsonl"
+    real.write_text("{}")
+    (tmp_path / "link.jsonl").symlink_to(real)
+    os.mkfifo(tmp_path / "pipe.jsonl")
+    for name in ("link.jsonl", "pipe.jsonl"):
+        with pytest.raises(OSError):
+            open_regular(tmp_path / name)  # returns at once: never waits for a writer
+        assert read_meta(tmp_path / name) == {}
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "agent-a.jsonl").write_text("{}")
+    session = tmp_path / "home" / "projects" / "p" / "sid"
+    session.mkdir(parents=True)
+    (session / "subagents").symlink_to(outside)
+    reader = TranscriptReader(tmp_path / "home")
+    assert reader.subagent_files(session, "sid") == []
+    folders, complete = reader.project_folders()
+    assert complete and session_evidence(folders, "sid") == ([], [], False)  # and close is told
+    with pytest.raises(OSError):  # a path found before the folder was replaced by a link
+        open_regular(session / "subagents" / "agent-a.jsonl")
+    sessions = tmp_path / "home" / "sessions"
+    sessions.mkdir()
+    os.mkfifo(sessions / "pipe.json")
+    (sessions / "link.json").symlink_to(real)
+    records, notices = SessionReader(tmp_path / "home").read()
+    assert records == () and notices == ("skipped 2 unreadable session file(s)",)
+
+
+def test_the_latest_folder_is_certain_only_when_nothing_newer_was_skipped(tmp_path: Path) -> None:
+    from agentview.sources.transcripts import MAX_LINE_BYTES, TAIL_WINDOWS, latest_cwd
+
+    path = tmp_path / "s.jsonl"
+    here = json.dumps({"type": "user", "cwd": str(tmp_path)}) + "\n"
+    path.write_text(here + json.dumps({"type": "summary"}) + "\n")
+    assert latest_cwd(path) == (tmp_path, True)
+    path.write_text("")
+    assert latest_cwd(path) == (None, True)  # nothing said: not a doubt
+    for newer in ("not json", '{"half": ', "x" * (MAX_LINE_BYTES + 1), '{"cwd": "relative"}'):
+        path.write_text(here + newer)
+        assert latest_cwd(path) == (None, False), newer[:20]
+    filler = json.dumps({"type": "user", "x": "x" * 500_000}) + "\n"
+    path.write_text(here + filler * (TAIL_WINDOWS[-1] // 500_000 + 1))
+    assert latest_cwd(path) == (None, False)  # too far back
+    assert latest_cwd(tmp_path / "missing.jsonl") == (None, False)

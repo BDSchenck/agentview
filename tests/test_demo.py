@@ -7,14 +7,17 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
+from agentview.cli import _LiveDemo
 from agentview.commands import build_parser
 from agentview.demo import DemoWorld
 from agentview.demo import timeline as script
 from agentview.model import Snapshot
+from conftest import NOW
 
 CHECKPOINTS = (
     0, 2.75, 3, 3.25, 3.5, 3.75, 5.5, 6.5, 11, 12.25, 12.5, 14.25, 18, 18.5, 19.75, 20.25, 20.75, 21.25, 24,
@@ -261,3 +264,39 @@ def test_time_cannot_go_backwards(git_available: None) -> None:
             world.advance_to(2)
         world.restart()
         assert world.now == world.base_time
+
+
+def test_failed_demo_build_cleans_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def explode(self: DemoWorld) -> None:
+        raise RuntimeError("git broke")
+
+    monkeypatch.setattr(DemoWorld, "_build_repos", explode)
+    with pytest.raises(RuntimeError), DemoWorld(parent_dir=tmp_path):
+        pass
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_live_demo_close_stops_the_timeline() -> None:
+    class FakeWorld:
+        now = NOW
+
+        def __init__(self) -> None:
+            self.steps = 0
+            self.stepped = threading.Event()
+
+        def advance_to(self, seconds: float) -> None:
+            self.steps += 1
+            self.stepped.set()
+
+        def restart(self) -> None:
+            self.steps += 1
+
+    world = FakeWorld()
+    demo = _LiveDemo(world, lambda: None)  # type: ignore[arg-type]
+    assert world.stepped.wait(5)
+    demo.close()
+    assert not demo.thread.is_alive()
+    steps = world.steps
+    with pytest.raises(RuntimeError):
+        demo.snapshot()
+    assert world.steps == steps

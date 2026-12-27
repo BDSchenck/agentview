@@ -318,3 +318,68 @@ def test_continue_never_opens_a_conversation_twice(
     env = {"CLAUDE_CONFIG_DIR": str(home)}
     assert manager.launch(**args, env=env, cwd=cwd, continue_last=True) == 0
     assert ("--resume" in seen[0]) is not already_open
+
+
+def test_batch_files_never_get_interpretable_arguments() -> None:
+    brief = "--append-system-prompt-file"
+    assert manager.batch_file_unsafe(["C:/npm/claude.cmd", brief, "C:/a&b/x.md"])
+    assert manager.batch_file_unsafe(["C:/npm/CLAUDE.BAT", brief, "C:/100%/x.md"])
+    assert not manager.batch_file_unsafe(["C:/npm/claude.cmd", brief, "C:/Program Files/x.md"])
+    assert not manager.batch_file_unsafe(["C:/bin/claude.exe", brief, "C:/a&b/x.md"])
+
+
+def test_batch_file_path_itself_is_checked() -> None:
+    assert manager.batch_file_unsafe(["C:/tools/%BIN%/claude.cmd", "-n", "agentmanager"])
+
+
+def test_launch_refuses_an_unsafe_batch_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setattr(manager.shutil, "which", lambda name: "C:/npm/claude.cmd")
+    monkeypatch.setattr(manager, "batch_file_unsafe", lambda command: True)
+    monkeypatch.setattr(subprocess, "Popen", lambda command: pytest.fail("must not start claude"))
+    code = manager.launch(
+        roots=[], interval=1.0, include_all=False, no_split=True, env={}, cwd=tmp_path
+    )
+    assert code == manager.EXIT_UNAVAILABLE
+    assert "batch file" in capsys.readouterr().err
+
+
+def test_display_command_quotes_for_the_shell() -> None:
+    posix = manager.display_command(["agentview", "--root", "/tmp/a;b $(x)"], windows=False)
+    assert posix == "agentview --root '/tmp/a;b $(x)'"
+    windows = manager.display_command(
+        ["agentview", "--root", "C:\\it's here", "--root", "C:\\plain"], windows=True
+    )
+    assert windows == "agentview --root 'C:\\it''s here' --root C:\\plain"
+    assert (
+        manager.display_command(["C:\\a b\\x.exe", "-v"], windows=True) == "& 'C:\\a b\\x.exe' -v"
+    )
+
+
+def test_windows_terminal_escapes_the_directory_too(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(manager.shutil, "which", lambda name: f"C:/bin/{name}.exe")
+    odd = tmp_path / "work;new-tab"
+    _, commands = manager.split_commands({"WT_SESSION": "x"}, odd, ["py"])
+    directory = commands[0][commands[0].index("-d") + 1]
+    assert directory.endswith("work\\;new-tab")
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1", "0.1"])
+def test_manager_rejects_bad_intervals(value: str) -> None:
+    with pytest.raises(SystemExit):
+        manager.build_parser().parse_args(["--interval", value])
+
+
+def test_the_manager_prints_no_escapes(capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentview import manager
+
+    manager._open_view([Path("/code/\x1b[31mred")], 1.0, False, True, {}, Path("/code"))
+    monkeypatch.setattr(manager.shutil, "which", lambda name: "/x\x1b[31m&/claude.cmd")
+    manager.launch(
+        roots=(), interval=1.0, include_all=False, no_split=True, env={}, cwd=Path("/code")
+    )
+    out, err = capsys.readouterr()
+    assert "red" in out and "claude.cmd" in err and "\x1b" not in out + err

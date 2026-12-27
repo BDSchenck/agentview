@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from agentview.sources.sessions import SessionReader, parse_registry_entry, pid_liveness
+from agentview.sources.transcripts import parse_timestamp
 from conftest import NOW, ms, write_session
 
 
@@ -93,3 +94,42 @@ def test_a_reused_pid_is_not_the_old_session() -> None:
     ):
         record = parse_registry_entry({**entry, "procStart": recorded}, pid_liveness)
         assert record is not None and record.liveness == expected
+
+
+def alive(_pid: int) -> str:
+    return "alive"
+
+
+def test_out_of_range_values() -> None:
+    base = {"sessionId": "abc", "cwd": str(Path.cwd())}
+    assert parse_registry_entry({**base, "pid": 2**40}, alive) is None
+    assert pid_liveness(2**40) == "dead"
+    assert parse_timestamp("0001-01-01T00:00:00+05:00") is None
+
+
+@pytest.mark.parametrize("sid", ["../escape", "/tmp/other", "a/b", "*", "x?", "[x]", "", "a" * 200])
+def test_unsafe_session_ids_are_rejected(sid: str) -> None:
+    entry = {"sessionId": sid, "pid": 1, "cwd": str(Path.cwd())}
+    assert parse_registry_entry(entry, alive) is None
+
+
+def test_uuid_session_ids_are_accepted() -> None:
+    entry = {"sessionId": "0f1e2d3c-0000-4000-8000-000000000001", "pid": 1, "cwd": str(Path.cwd())}
+    assert parse_registry_entry(entry, alive) is not None
+
+
+def test_two_sessions_that_share_a_job_id_cannot_be_attached_to(claude_home: Path) -> None:
+    from agentview.sources.sessions import SessionReader
+    from conftest import write_session
+
+    first = "aaaaaaaa-0000-4000-8000-000000000001"
+    second = "aaaaaaaa-0000-4000-8000-000000000002"
+    third = "bbbbbbbb-0000-4000-8000-000000000003"
+    for number, sid in enumerate((first, second, third)):
+        write_session(claude_home, f"{number}.json", sessionId=sid, kind="bg", jobId=sid[:8])
+    records, _ = SessionReader(claude_home).read()
+    assert {r.session_id: r.job_id for r in records} == {
+        first: None,
+        second: None,
+        third: third[:8],
+    }

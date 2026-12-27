@@ -23,7 +23,7 @@ from agentview.managed import ManagedStore, RecordError, codex_names
 from agentview.sources.codex import CodexReader, Occupant
 from conftest import commit_file, git, write_session
 from fakecodex import SESSION
-from test_lifecycle import Rig
+from rig import Rig
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Codex agents are Linux-only")
 OTHER = "01a00000-0000-7000-8000-0000000000ff"

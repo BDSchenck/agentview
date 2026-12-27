@@ -5,8 +5,7 @@ holds identities and locations only: never the task, a transcript or anything fr
 Code's own files. It is evidence of ownership, not authority: close re-derives the expected
 branch and worktree and checks them against Git before touching anything.
 
-A Codex agent's record has one more key, ``codex``. A record without it is a Claude Code agent's,
-written exactly as before there were others.
+A Codex agent's record has one more key, ``codex``; one without it is a Claude Code agent's.
 """
 
 from __future__ import annotations
@@ -29,7 +28,7 @@ from agentview.sources.sessions import JOB_ID, UUID
 
 SCHEMA_VERSION = 1
 MAX_RECORD_BYTES = 16 * 1024
-LOCK_WAIT = 120.0  # how long a spawn or close waits for another one to finish
+LOCK_WAIT = 120.0  # how long a command waits for another one to finish
 LOCK_POLL = 0.25
 NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 RESERVED_NAMES = frozenset(
@@ -52,7 +51,7 @@ class LockError(RecordError):
 
 @dataclass(frozen=True, slots=True)
 class CodexProcess:
-    """A Codex agent's latest ``codex exec`` run. The first three are ``None`` until it started."""
+    """A Codex agent's latest ``codex exec`` run. All but ``sandbox`` are ``None`` until it started."""
 
     sandbox: bool  # False: started with --no-sandbox, and so are its follow-ups
     pid: int | None = None

@@ -9,6 +9,7 @@ from agentview.git_control import GitControl, GitError
 from agentview.paths import normalize_path
 from agentview.sources.git import (
     GitReader,
+    git_environment,
     parse_shortstat,
     parse_status_porcelain,
     parse_worktree_porcelain,
@@ -229,3 +230,90 @@ def test_watch_mode_refreshes_a_bounded_number(repo: Path, tmp_path: Path) -> No
     calls.clear()
     reader.collect([repo], [], refresh_all=True)
     assert len(calls) == 5
+
+
+def test_git_environment_drops_inherited_git_variables() -> None:
+    env = git_environment(
+        {
+            "PATH": "/bin",
+            "GIT_TRACE": "/tmp/trace",
+            "GIT_OBJECT_DIRECTORY": "/tmp/objects",
+            "GIT_CONFIG_PARAMETERS": "'core.pager'='evil'",
+            "GIT_DIR": "/elsewhere",
+        }
+    )
+    assert env["PATH"] == "/bin"
+    assert not {"GIT_TRACE", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG_PARAMETERS", "GIT_DIR"} & set(env)
+    assert env["GIT_NO_LAZY_FETCH"] == "1" and env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_inherited_trace_file_is_not_written(
+    tmp_path: Path, git_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = init_repo(tmp_path / "r")
+    trace = tmp_path / "trace.log"
+    monkeypatch.setenv("GIT_TRACE", str(trace))
+    GitReader().collect([repo], [], refresh_all=True)
+    assert not trace.exists()
+
+
+def test_head_is_fresh_after_a_commit(tmp_path: Path, git_env: None) -> None:
+    repo = init_repo(tmp_path / "r")
+    reader = GitReader(monotonic=lambda: 0.0)  # a frozen clock: every cache is still "fresh"
+    (state,), _ = reader.collect([repo], [], refresh_all=True)
+    first = state.worktrees[0].facts.head
+    new_head = commit_file(repo, "a.txt", "a\n", "second")
+    (state,), _ = reader.collect([repo], [], refresh_all=True)
+    assert first and state.worktrees[0].facts.head == new_head != first
+
+
+def test_unborn_branch_gets_measured_after_its_first_commit(tmp_path: Path, git_env: None) -> None:
+    repo = tmp_path / "empty"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    reader = GitReader(monotonic=lambda: 0.0)
+    (state,), _ = reader.collect([repo], [], refresh_all=True)
+    assert state.worktrees[0].facts.head is None
+    commit_file(repo, "a.txt", "a\n", "first")
+    (state,), _ = reader.collect([repo], [], refresh_all=True)
+    facts = state.worktrees[0].facts
+    assert facts.head is not None and (facts.ahead, facts.behind) == (0, 0)
+
+
+def test_branch_switch_shows_up_before_the_listing_expires(tmp_path: Path, git_env: None) -> None:
+    from agentview.sources.git import DISCOVERY_TTL, FACTS_TTL
+
+    repo = init_repo(tmp_path / "r")
+    clock = [0.0]
+    reader = GitReader(monotonic=lambda: clock[0])
+    (state,), _ = reader.collect([repo], [], refresh_all=False)
+    assert state.worktrees[0].facts.branch == "main"
+    git(repo, "switch", "-q", "-c", "feature")
+    commit_file(repo, "f.txt", "f\n", "feature work")
+    clock[0] = (FACTS_TTL + DISCOVERY_TTL) / 2  # facts expired, worktree listing still cached
+    (state,), _ = reader.collect([repo], [], refresh_all=False)
+    facts = state.worktrees[0].facts
+    assert state.worktrees[0].entry.branch == "main"  # the cached listing is stale...
+    assert facts.identity and facts.branch == "feature"  # ...but the measurement is not
+    git(repo, "switch", "-q", "--orphan", "fresh")
+    clock[0] += FACTS_TTL
+    (state,), _ = reader.collect([repo], [], refresh_all=False)
+    facts = state.worktrees[0].facts
+    assert (facts.identity, facts.head, facts.branch) == (True, None, "fresh")
+
+
+def test_unreadable_discovery_candidate_is_skipped(
+    tmp_path: Path, git_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = init_repo(tmp_path / "good")
+    (tmp_path / "locked").mkdir()
+    original = Path.is_dir
+
+    def is_dir(self: Path) -> bool:
+        if self.name == "locked":
+            raise PermissionError("denied")
+        return original(self)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    repos, notices = GitReader().collect([tmp_path / "locked"], [tmp_path], refresh_all=True)
+    assert [r.path.name for r in repos] == [repo.name] and notices == ()

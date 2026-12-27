@@ -6,16 +6,22 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from agentview.demo.world import _remove_tree
 from agentview.paths import project_slug
 
+if TYPE_CHECKING:
+    from rig import Rig
+
 NOW = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+ESC = "\x1b[2J\x1b]0;pwned\x07"  # what no program may get onto the terminal
 
 
 def iso(dt: datetime) -> str:
@@ -188,3 +194,15 @@ def history_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "history" / "test.jsonl"
     monkeypatch.setattr(history, "history_file", lambda claude_home: path)
     return path
+
+
+@pytest.fixture
+def rig(git_env: None) -> Iterator[Rig]:
+    from rig import Rig
+
+    # A short root: transcript paths under pytest's deep tmp_path exceed Windows MAX_PATH.
+    root = Path(tempfile.mkdtemp(prefix="av-")).resolve()
+    try:
+        yield Rig(root)
+    finally:
+        _remove_tree(root)

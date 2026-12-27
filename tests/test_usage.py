@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import timedelta, timezone
 from pathlib import Path
 
@@ -105,3 +106,44 @@ def test_oversized_line_skipped(tmp_path: Path) -> None:
         fh.write('{"type":"assistant","pad":"' + "z" * (2 * 1024 * 1024) + '"}\n')
         fh.write(json.dumps(tool_use("Read", {}, tool_id="t1")) + "\n")
     assert UsageLedger(local_tz=timezone.utc).update([path], NOW).tool_calls == 1
+
+
+def test_replaced_transcript_is_reread(tmp_path: Path) -> None:
+    path = tmp_path / "a.jsonl"
+    write_jsonl(path, [tool_use("Read", {}, tool_id="t1", msg_id="m1")])
+    ledger = UsageLedger(local_tz=timezone.utc)
+    assert ledger.update([path], NOW).tool_calls == 1
+    replacement = tmp_path / "b.jsonl"  # same size, different content, new file
+    write_jsonl(replacement, [tool_use("Read", {}, tool_id="t2", msg_id="m2")])
+    os.replace(replacement, path)
+    totals = ledger.update([path], NOW)
+    assert totals.tool_calls == 1
+    assert ledger._streams[path].tool_ids == {"t2"}
+
+
+def test_oversized_line_is_skipped_across_refreshes(tmp_path: Path) -> None:
+    path = tmp_path / "a.jsonl"
+    ledger = UsageLedger(local_tz=timezone.utc)
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write('{"type":"assistant","pad":"' + "z" * (2 * 1024 * 1024))
+    assert ledger.update([path], NOW).tool_calls == 0
+    # The rest of the same oversized line looks like a record on its own; it must not count.
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(tool_use("Read", {}, tool_id="bad")) + "\n")
+        fh.write(json.dumps(tool_use("Read", {}, tool_id="good")) + "\n")
+    ledger.update([path], NOW)
+    assert ledger._streams[path].tool_ids == {"good"}
+
+
+def test_unrepresentable_dates_do_not_crash(tmp_path: Path) -> None:
+    from agentview.sources.git import _from_epoch
+
+    assert _from_epoch("9" * 30) is None and _from_epoch(None) is None
+    path = tmp_path / "a.jsonl"
+    ancient = tool_use("Read", {}, tool_id="old")
+    ancient["timestamp"] = "0001-01-01T00:00:00Z"
+    write_jsonl(path, [ancient, tool_use("Read", {}, tool_id="new")])
+    west = timezone(timedelta(hours=-5))  # year 1 UTC is year 0 here: unrepresentable
+    ledger = UsageLedger(local_tz=west)
+    ledger.update([path], NOW)
+    assert ledger._streams[path].tool_ids == {"new"}

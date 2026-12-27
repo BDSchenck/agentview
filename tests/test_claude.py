@@ -208,3 +208,10 @@ def test_stop_that_never_lands_is_reported() -> None:
 def test_environment_drops_git_variables() -> None:
     env = claude_environment({"GIT_DIR": "x", "git_trace": "1", "PATH": "p", "CLAUDECODE": "1"})
     assert env == {"PATH": "p", "CLAUDECODE": "1"}
+
+
+def test_a_jobs_relative_folder_is_unknown() -> None:
+    from agentview.claude import parse_inventory
+
+    row = {"id": "0000000a", "kind": "background", "cwd": "somewhere", "pid": 1}
+    assert parse_inventory(json.dumps([row]).encode())[0].cwd is None
