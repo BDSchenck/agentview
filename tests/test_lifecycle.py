@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -202,12 +203,61 @@ def test_untrusted_workspace_is_undone_so_it_can_be_retried(rig: Rig) -> None:
     assert rig.spawn().error is None
 
 
-def test_other_launch_failures_keep_what_exists(rig: Rig) -> None:
-    rig.fake.launch_error = "something else broke"
+def test_a_failed_launch_says_why_and_is_undone(rig: Rig) -> None:
+    rig.fake.launch_error = "\x1b[31mUsage limit reached\x1b[0m\n resets 3am " + "x" * 5000
     out = rig.spawn()
     assert out.exit_code == EXIT_FAILED and out.error.code == "launch_failed"
+    assert "Claude Code said: Usage limit reached resets 3am" in out.error.message
+    assert "\x1b" not in out.error.message and len(out.error.message) < 400
+    assert "retried" in out.error.hint
+    assert out.completed == [] and out.remaining == ["worktree_create", "session_start"]
+    assert not rig.worker.exists() and rig.branches() == ["main"]
+    assert list(rig.store.directory.glob("*.json")) == []
+    rig.fake.launch_error = None
+    assert rig.spawn().error is None
+
+
+@pytest.mark.parametrize("doubt", ["job", "ended job", "no list", "file", "announced", "signal"])
+def test_a_failed_launch_is_not_undone_when_in_doubt(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, doubt: str
+) -> None:
+    real = rig.fake._launch
+
+    def launch(args, cwd):  # type: ignore[no-untyped-def]
+        code, out = 1, b""
+        if doubt in ("job", "ended job"):
+            real(args, cwd)
+            if doubt == "ended job":
+                rig.fake.end_process("00000001")
+        elif doubt == "no list":
+            monkeypatch.setattr(rig.fake, "_inventory", lambda: {"not": "a list"})
+        elif doubt == "file":
+            (cwd / "notes.txt").write_text("x")
+        elif doubt == "announced":
+            out = b"backgrounded in some new format\n"
+        else:
+            code = -9
+        return subprocess.CompletedProcess(args, code, out, b"broke")
+
+    rig.fake._launch = launch  # type: ignore[method-assign]
+    out = rig.spawn()
+    unconfirmed = doubt in ("announced", "signal")
+    assert out.error.code == ("launch_unconfirmed" if unconfirmed else "launch_failed")
+    assert "broke" in out.error.message
+    assert "kept" in (out.error.message if unconfirmed else out.error.hint)
+    if "job" in doubt:
+        assert "00000001" in out.error.hint and "second copy" in out.error.hint
     assert out.completed == ["worktree_created"] and "session_start" in out.remaining
-    assert rig.worker.is_dir() and len(list(rig.store.directory.glob("*.json"))) == 1
+    assert rig.worker.is_dir() and "agentview/api" in rig.branches()
+    assert len(list(rig.store.directory.glob("*.json"))) == 1
+
+
+def test_a_launch_that_times_out_is_never_undone(rig: Rig) -> None:
+    def launch(args, cwd):  # type: ignore[no-untyped-def]
+        raise subprocess.TimeoutExpired(args, 60)
+
+    rig.fake._launch = launch  # type: ignore[method-assign]
+    assert rig.spawn().error.code == "launch_unconfirmed" and rig.worker.is_dir()
 
 
 def test_unparseable_launch_output_is_unconfirmed(rig: Rig) -> None:
@@ -726,6 +776,34 @@ def test_close_refuses_when_someone_else_is_in_the_worktree(rig: Rig) -> None:
     assert out.error.code == "foreign_occupant" and "visitor" in out.error.message
 
 
+@pytest.mark.parametrize("case", ["passing", "launched there", "with a visitor", "not manager"])
+def test_close_tells_agentmanager_how_to_leave_the_worktree(rig: Rig, case: str) -> None:
+    from agentview.paths import project_slug
+
+    rig.spawn()
+    rig.finish_work()
+    start = rig.worker if case == "launched there" else rig.repo
+    name = "someone" if case == "not manager" else "agentmanager"
+    write_session(rig.home, "m.json", sessionId=OTHER, cwd=str(start), name=name)
+    folder = rig.home / "projects" / project_slug(str(start))
+    folder.mkdir(parents=True, exist_ok=True)
+    transcript = folder / f"{OTHER}.jsonl"
+    transcript.write_text(json.dumps({"cwd": str(rig.worker)}) + "\n")
+    if case == "with a visitor":
+        visitor = "99999999-0000-4000-8000-000000000000"
+        write_session(rig.home, "v.json", sessionId=visitor, cwd=str(rig.worker), name="visitor")
+    out = rig.close()
+    assert out.exit_code == EXIT_REFUSED and out.error.code == "foreign_occupant"
+    assert "stop" not in rig.fake.subcommands() and rig.worker.is_dir()
+    if case != "passing":
+        assert out.error.hint is None  # running a command elsewhere would not be enough
+        return
+    assert "main checkout" in out.error.hint and str(rig.repo) in out.error.hint
+    with transcript.open("a") as fh:  # what the hint says to do
+        fh.write(json.dumps({"cwd": str(rig.repo)}) + "\n")
+    assert rig.close().error is None
+
+
 def test_close_refuses_unknown_and_manager_targets(rig: Rig) -> None:
     assert rig.close("nobody").error.code == "not_managed"
     assert rig.close("agentmanager").error.code == "manager_target"
@@ -957,3 +1035,59 @@ def test_close_only_takes_ask_permissions_on_spawn() -> None:
         lifecycle.build_parser("close").parse_args(
             ["a", "--repo", ".", "--merged-into", "main", "--ask-permissions"]
         )
+
+
+@pytest.fixture
+def cli_rig(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
+    """The command line wired to the rig's fake claude."""
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(lifecycle, "claude_home", lambda: rig.home)
+    monkeypatch.setattr(lifecycle, "ManagedStore", lambda directory: rig.store)
+    monkeypatch.setattr(lifecycle, "ClaudeClient", lambda executable: rig.claude)
+    monkeypatch.delenv("AGENTVIEW_ASK_PERMISSIONS", raising=False)
+    return rig
+
+
+def spawn_args(rig: Rig, *task: str, name: str = "api") -> list[str]:
+    return [name, "--repo", str(rig.repo), "--base", "main", *task]
+
+
+def stdin(monkeypatch: pytest.MonkeyPatch, data: bytes) -> None:
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(data), encoding="ascii"))
+
+
+@pytest.mark.parametrize("source", ["file", "stdin"])
+def test_a_task_file_arrives_byte_for_byte(
+    cli_rig: Rig, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    data = 'Fix `run` and $HOME \\ "it\'s"\r\n\r\n\tcafé ☕\n  end \n\n'.encode()
+    path = cli_rig.repo.parent / "task.md"
+    path.write_bytes(data)
+    stdin(monkeypatch, data)
+    given = str(path) if source == "file" else "-"
+    assert lifecycle.main("spawn", spawn_args(cli_rig, "--task-file", given)) == 0
+    launch = next(c for c in cli_rig.fake.calls if c[1] == "--bg")
+    assert launch[-1].encode() == data
+
+
+@pytest.mark.parametrize(
+    ("data", "said"),
+    [(None, "Could not read"), (b"\xff\xfe", "not valid UTF-8"), (b"", "is empty"),
+     ("é".encode() * 5000, "longer than 8192"), (b"x\0y", "NUL"), (b"- a list", "start with")],
+)  # fmt: skip
+def test_a_bad_task_file_is_refused_before_anything(
+    cli_rig: Rig, capsys: pytest.CaptureFixture[str], data: bytes | None, said: str
+) -> None:
+    path = cli_rig.repo.parent / "task.md"
+    if data is not None:
+        path.write_bytes(data)
+    code = lifecycle.main("spawn", spawn_args(cli_rig, "--task-file", str(path), "--json"))
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert code == EXIT_INVALID and error["code"] == "invalid_task" and said in error["message"]
+    assert cli_rig.fake.calls == [] and cli_rig.branches() == ["main"]
+
+
+@pytest.mark.parametrize("task", [[], ["--task", "x", "--task-file", "y"]])
+def test_spawn_takes_exactly_one_kind_of_task(cli_rig: Rig, task: list[str]) -> None:
+    assert lifecycle.main("spawn", spawn_args(cli_rig, *task)) == EXIT_INVALID
+    assert cli_rig.fake.calls == []

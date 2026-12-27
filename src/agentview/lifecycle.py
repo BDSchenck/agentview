@@ -5,7 +5,8 @@ spawn
     Creates the branch ``agentview/NAME`` and the sibling worktree ``<repo>-NAME`` from
     ``--base``, then starts a Claude Code background agent there with the task. Permissions
     are bypassed unless ``--ask-permissions`` is given: the worktree is what keeps the agent's
-    changes apart from everyone else's. ``--model`` and ``--effort`` are passed on to Claude Code.
+    changes apart from everyone else's. If the launch definitely failed, the worktree and branch
+    are taken back while they are still untouched. ``--model`` and ``--effort`` are passed on to Claude Code.
 
 close
     Refuses unless the agent is idle (or already stopped), has no running subagents, shares
@@ -30,6 +31,8 @@ from typing import Literal
 
 from agentview.claude import (
     EFFORT_LEVELS,
+    MAX_TASK_BYTES,
+    NOT_STARTED,
     ClaudeClient,
     ClaudeError,
     NativeAgent,
@@ -223,7 +226,8 @@ def _spawn(
                 f"an agent named {name} already exists in this repository.",
                 f"Close it first: agentview close {name} --repo {main} --merged-into {base}",
             )
-        if any(a.name == name and a.running for a in claude.list_agents()):
+        listed = claude.list_agents()
+        if any(a.name == name and a.running for a in listed):
             raise _refuse("name_conflict", f"a running background agent is already named {name}.")
         branch, path = worker_branch(name), worker_path(main, name)
         if git.branch_tip(main, branch) is not None:
@@ -256,12 +260,18 @@ def _spawn(
                 effort=effort,
             )
         except ClaudeError as exc:
-            if exc.code == "workspace_untrusted":
-                # Claude Code refused before starting anything, so the new worktree and branch
-                # are unused: take them back so the same spawn can simply be run again.
-                kept = _undo_spawn(outcome, record, store, claude, git, base_oid, home)
+            if exc.code in NOT_STARTED:
+                # Nothing was started, so the new worktree and branch should be unused: take
+                # them back so the same spawn can simply be run again.
+                before = frozenset(a.job_id for a in listed)
+                kept = _undo_spawn(outcome, record, store, claude, git, base_oid, home, before)
                 if kept is not None:
-                    exc.hint = f"{exc.hint} {kept}"
+                    exc.hint = f"{exc.hint} {kept}" if exc.hint else kept
+                elif exc.hint is None:
+                    exc.hint = (
+                        "The new worktree and branch were removed again, so the same spawn can be "
+                        "retried once the cause is fixed."
+                    )
             raise
         agent = claude.confirm_launch(job_id, name=name, cwd=path)
         record = replace(record, session_id=agent.session_id, job_id=job_id)
@@ -279,13 +289,25 @@ def _undo_spawn(
     git: GitControl,
     base_oid: str,
     home: Path,
+    jobs_before: frozenset[str],
 ) -> str | None:
-    """Take back a worktree Claude Code refused to start in, if it is still exactly as made: the
-    same registered worktree, on its branch, at the base commit, with nothing written, nothing
-    in progress and nobody in it. Returns what to tell the user when anything was kept."""
+    """Take back a worktree in which no agent started, if Claude Code lists no new job for it and
+    it is still exactly as made: the same registered worktree, on its branch, at the base commit,
+    with nothing written, nothing in progress and nobody in it. Returns what to tell the user
+    when anything was kept."""
     path = record.worktree
     cleanup = f"agentview close {record.name} --repo {record.repo} --merged-into {record.base}"
     try:
+        for job in claude.list_agents():  # one that has already ended counts too
+            if job.job_id not in jobs_before and (
+                job.name == record.name or job.cwd is None or is_within(job.cwd, path)
+            ):
+                return (
+                    f"The new worktree {path} and branch {record.branch} were kept because Claude "
+                    f"Code lists a new job, {job.job_id}, that may be this agent. Check `claude "
+                    "agents` before retrying; do not start a second copy. If it is not running, "
+                    f"remove them with: {cleanup}"
+                )
         # The checkout last: looking for occupants takes a while, and removal deletes files.
         unchanged = not _occupied(record, claude, home) and _untouched(record, git, base_oid)
     except (ClaudeError, GitError, LifecycleError):
@@ -373,6 +395,7 @@ class _Occupancy:
     status: str | None  # its status in agentview's snapshot, when registered
     children: int  # its unfinished subagents, however long they have been quiet
     others: tuple[str, ...]  # other live agents or subagents inside the worktree
+    manager_passing: bool  # agentmanager is one of them, only by the folder it last worked in
     uncertain: str | None  # why this is not the whole truth, or None when everything was read
 
 
@@ -381,7 +404,7 @@ def _occupancy(home: Path, record: ManagedAgent) -> _Occupancy:
 
     Whatever cannot be read is reported as ``uncertain``: silence is never taken for absence.
     """
-    from agentview.snapshot import session_status
+    from agentview.snapshot import MANAGER_NAME, session_status
     from agentview.sources.sessions import SessionReader
     from agentview.sources.transcripts import TranscriptReader, latest_cwd, session_evidence
 
@@ -390,7 +413,7 @@ def _occupancy(home: Path, record: ManagedAgent) -> _Occupancy:
     doubts = [n for n in notices if n.startswith("skipped")]
     if not complete:
         doubts.append("the project folders could not be listed")
-    registered, status = False, None
+    registered, status, manager_passing = False, None, False
     others: list[str] = []
     live = [r for r in records if r.liveness != "dead"]
     processes: dict[str, set[int]] = {}
@@ -421,6 +444,8 @@ def _occupancy(home: Path, record: ManagedAgent) -> _Occupancy:
                 doubts.append(f"it is unknown where {name} is working")
         if any(is_within(place, record.worktree) for place in places):
             others.append(name)
+            if session.name == MANAGER_NAME and not is_within(session.cwd, record.worktree):
+                manager_passing = True
         for child in _unfinished(children):
             cwd, _ = latest_cwd(child)
             if cwd is None:
@@ -433,7 +458,9 @@ def _occupancy(home: Path, record: ManagedAgent) -> _Occupancy:
         if not complete:
             doubts.append("its files could not all be examined")
     uncertain = doubts[0] if doubts else None
-    return _Occupancy(registered, status, len(_unfinished(mine)), tuple(others), uncertain)
+    return _Occupancy(
+        registered, status, len(_unfinished(mine)), tuple(others), manager_passing, uncertain
+    )
 
 
 def _unfinished(children: list[Path]) -> list[Path]:
@@ -688,6 +715,10 @@ def _check_agent(
         raise _refuse(
             "foreign_occupant",
             f"Refusing to close {name}: {', '.join(occupancy.others)} is working in its worktree.",
+            f"agentmanager's own last command ran in that worktree. Run a separate command from "
+            f"the main checkout first (`cd {record.repo}`), then try again."
+            if occupancy.manager_passing and len(occupancy.others) == 1
+            else None,
         )
     return native
 
@@ -810,7 +841,13 @@ def build_parser(command: Command) -> argparse.ArgumentParser:
         parser.add_argument("name", help="agent name: lowercase letters, digits and hyphens")
         parser.add_argument("--repo", required=True, type=Path, help="the repository")
         parser.add_argument("--base", required=True, help="the local branch to start from")
-        parser.add_argument("--task", required=True, help="what the agent should do")
+        task = parser.add_mutually_exclusive_group(required=True)
+        task.add_argument("--task", help="what the agent should do")
+        task.add_argument(
+            "--task-file",
+            metavar="PATH",
+            help="read the task from a UTF-8 file instead, exactly as written (-: standard input)",
+        )
         parser.add_argument(
             "--model", metavar="NAME", help="the agent's model (default: Claude Code's own choice)"
         )
@@ -837,6 +874,34 @@ def build_parser(command: Command) -> argparse.ArgumentParser:
         )
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     return parser
+
+
+def _read_task(source: str) -> str:
+    """The task in the file ``source`` (``-``: standard input), byte for byte."""
+    where = "standard input" if source == "-" else source
+    limit = MAX_TASK_BYTES + 1  # enough to see that it is too long, however long it is
+    try:
+        if source != "-":
+            with open(source, "rb") as fh:
+                data = fh.read(limit)
+        elif sys.stdin is None:
+            raise OSError("it is closed")
+        else:
+            data = sys.stdin.buffer.read(limit)
+    except (OSError, ValueError) as exc:
+        reason = getattr(exc, "strerror", None) or exc
+        raise LifecycleError(
+            EXIT_INVALID, "invalid_task", f"Could not read the task from {where}: {reason}."
+        ) from exc
+    if len(data) == limit:
+        problem = f"the task is longer than {MAX_TASK_BYTES} bytes"
+        raise LifecycleError(EXIT_INVALID, "invalid_task", f"Invalid task: {problem}.")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LifecycleError(
+            EXIT_INVALID, "invalid_task", f"The task in {where} is not valid UTF-8."
+        ) from exc
 
 
 def _report(outcome: Outcome, as_json: bool) -> None:
@@ -872,6 +937,9 @@ def main(command: Command, argv: list[str]) -> int:
         return outcome.exit_code
     outcome = Outcome(command)
     try:
+        task = ""
+        if command == "spawn":
+            task = args.task if args.task_file is None else _read_task(args.task_file)
         found = shutil.which("claude")
         # Absolute, so the program checked here is the one run from the worktree later.
         claude_exe = os.path.abspath(found) if found else None
@@ -891,7 +959,7 @@ def main(command: Command, argv: list[str]) -> int:
                 args.name,
                 repo=args.repo,
                 base=args.base,
-                task=args.task,
+                task=task,
                 store=store,
                 claude=client,
                 git=git,
