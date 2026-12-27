@@ -356,7 +356,8 @@ def wait_main(argv: list[str]) -> int:
         print(f"agentview wait: {sanitize_display(error.message)}", file=sys.stderr)
         if error.hint:
             print(f"  {sanitize_display(error.hint)}", file=sys.stderr)
-        return error.exit_code
+        # 1 means that the agent failed, which is not what happened here.
+        return EXIT_UNAVAILABLE if error.exit_code == EXIT_FAILED else error.exit_code
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
     print(sanitize_display(said), flush=True)

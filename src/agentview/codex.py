@@ -7,9 +7,8 @@ closed and its output going to private files:
   event names the session (``thread.started``).
 - ``codex exec … resume SESSION -- MESSAGE`` gives an idle session its next task.
 
-Codex has no command that stops such a run either. :func:`stop` therefore signals the process, and
-only one whose id and start time are both those saved at launch. SIGTERM lets Codex record that
-its turn was interrupted; nothing stronger is ever sent.
+Codex has no command that stops such a run either, and agentview never stops one that is at work:
+only a launch that did not start properly is ended, by the call that made it.
 
 **Permissions.** A run never asks: ``codex exec`` cannot. By default its commands are confined by
 Codex's sandbox, with a permission profile made for the worktree (see
@@ -21,13 +20,12 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,9 +64,9 @@ STOP_TIMEOUT = 15.0
 GIT_TIMEOUT = 10.0
 POLL_INTERVAL = 0.05
 MAX_OUTPUT_BYTES = 1024 * 1024
-# Files of the main repository that a commit in a linked worktree does not touch. The first two
+# Files of the main repository that a commit in a linked worktree does not touch. The first three
 # can hold commands that Git runs, the others are the main checkout's own.
-_PROTECTED = ("config", "hooks", "HEAD", "index", "worktrees")
+_PROTECTED = ("config", "config.worktree", "hooks", "HEAD", "index", "worktrees")
 
 Permissions = Literal["worktree", "bypass"]
 
@@ -142,7 +140,9 @@ def permission_profile(git_dir: Path, common_dir: Path) -> str:
     access = {str(common_dir): "write"}
     access.update({str(common_dir / name): "read" for name in _PROTECTED})
     access[str(git_dir)] = "write"
-    access.update({str(git_dir / name): "read" for name in ("commondir", "gitdir")})
+    access.update(
+        {str(git_dir / name): "read" for name in ("config.worktree", "commondir", "gitdir")}
+    )
     # A JSON string is also a TOML string, once non-ASCII characters are left as they are.
     entries = ",".join(
         f"{json.dumps(path, ensure_ascii=False)}={json.dumps(mode)}"
@@ -227,52 +227,6 @@ def is_running(pid: int, started: str | None) -> bool:
     """Whether the process saved at launch is still running, and not another one with its pid."""
     process = _process(pid)
     return process is not None and process == (started, False)
-
-
-def stop(
-    pid: int,
-    started: str | None,
-    *,
-    timeout: float = STOP_TIMEOUT,
-    monotonic: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
-) -> bool:
-    """End a run by the pid and process start saved at launch. True when it was running and has
-    ended; False when it was no longer running (its pid may be another process's by now)."""
-    if started is None or sys.platform == "win32":
-        raise CodexError(
-            1, "stop_unsupported", "agentview cannot tell whether that process is the agent's"
-        )
-    # A pidfd stays with its process: the pid cannot pass to another one after the check.
-    handle: int | None = None
-    try:
-        if sys.platform == "linux" and hasattr(os, "pidfd_open"):
-            try:
-                handle = os.pidfd_open(pid)
-            except ProcessLookupError:
-                return False
-            except OSError:
-                handle = None  # an old kernel
-        if not is_running(pid, started):
-            return False
-        try:
-            if sys.platform == "linux" and handle is not None:
-                signal.pidfd_send_signal(handle, signal.SIGTERM)
-            else:
-                os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return False
-        except OSError as exc:
-            raise CodexError(1, "stop_failed", f"could not signal process {pid}") from exc
-    finally:
-        if handle is not None:
-            os.close(handle)
-    deadline = monotonic() + timeout
-    while is_running(pid, started):
-        if monotonic() >= deadline:
-            raise CodexError(1, "stop_unconfirmed", f"Codex process {pid} is still running")
-        sleep(POLL_INTERVAL)
-    return True
 
 
 # --------------------------------------------------------------------------- running Codex

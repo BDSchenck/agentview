@@ -20,7 +20,7 @@ from agentview.codex import CodexClient, is_running, remove_run
 from agentview.demo.world import _remove_tree
 from agentview.lifecycle import EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE
 from agentview.managed import ManagedStore, RecordError, codex_names
-from agentview.sources.codex import CodexReader
+from agentview.sources.codex import CodexReader, Occupant
 from conftest import commit_file, git, write_session
 from fakecodex import SESSION
 from test_lifecycle import Rig
@@ -352,6 +352,38 @@ def test_another_codex_session_in_the_worktree_blocks_close(rig: CodexRig, kind:
     held = rig.hold(OTHER, rig.repo)  # elsewhere it is nobody's business
     assert rig.close().error is None
     held.close()  # type: ignore[attr-defined]
+
+
+def test_a_codex_session_in_an_unknown_place_blocks_close(
+    rig: CodexRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.spawn()
+    rig.wait()
+    monkeypatch.setattr(CodexReader, "occupants", lambda self, now: [Occupant(OTHER, ())])
+    out = rig.close()
+    assert code(out) == "registry_unreadable" and OTHER in str(out.error)
+    assert rig.worker.is_dir()
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_failed_launch_keeps_a_worktree_with_another_codex_session(
+    rig: CodexRig, monkeypatch: pytest.MonkeyPatch, known: bool
+) -> None:
+    places = (rig.worker,) if known else ()
+    monkeypatch.setattr(CodexReader, "occupants", lambda self, now: [Occupant(OTHER, places)])
+    assert code(rig.spawn(task="limit")) == "codex_usage_limit"
+    assert rig.worker.is_dir() and "agentview/api" in rig.branches()
+
+
+def test_waiting_that_fails_is_not_the_agent_failing(
+    rig: CodexRig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unreadable(*args: object, **kwargs: object) -> None:
+        raise ClaudeError(1, "list_failed", "`claude agents` failed")
+
+    monkeypatch.setattr(followup, "wait", unreadable)
+    assert cli.main(["wait", "api", "--repo", str(rig.repo)]) == EXIT_UNAVAILABLE
+    assert "claude agents" in capsys.readouterr().err
 
 
 def test_a_claude_session_in_the_worktree_blocks_close(rig: CodexRig) -> None:

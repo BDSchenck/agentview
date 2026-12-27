@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -14,7 +15,7 @@ from typing import Any
 import pytest
 
 from agentview import codex
-from agentview.codex import CodexClient, CodexError, CodexRun, is_running, stop
+from agentview.codex import CodexClient, CodexError, CodexRun, is_running
 from conftest import git, init_repo
 
 SESSION = "01a00000-0000-7000-8000-000000000001"
@@ -56,7 +57,8 @@ def world(tmp_path: Path, git_env: None) -> Iterator[World]:
     made = World(tmp_path)
     yield made
     for run in made.started:
-        stop(run.pid, run.process_start)
+        if is_running(run.pid, run.process_start):
+            os.kill(run.pid, signal.SIGKILL)
 
 
 def test_launch(world: World) -> None:
@@ -109,9 +111,10 @@ def test_the_permission_profile(world: World) -> None:
             str(common): "write",
             **{
                 str(common / name): "read"
-                for name in ("config", "hooks", "HEAD", "index", "worktrees")
+                for name in ("config", "config.worktree", "hooks", "HEAD", "index", "worktrees")
             },
             str(own): "write",
+            str(own / "config.worktree"): "read",
             str(own / "commondir"): "read",
             str(own / "gitdir"): "read",
         },
@@ -176,13 +179,28 @@ def test_a_running_session_is_not_resumed(world: World, monkeypatch: pytest.Monk
     assert not world.log.exists()
 
 
-def test_stop_only_ends_the_saved_process(world: World) -> None:
+def test_running_means_the_saved_process(world: World) -> None:
     run = world.launch("slow")
     assert run.process_start is not None
-    assert not stop(run.pid, "another time")
     assert is_running(run.pid, run.process_start)
-    with pytest.raises(CodexError):
-        stop(run.pid, None)
-    assert stop(run.pid, run.process_start)
-    assert not is_running(run.pid, run.process_start)
-    assert not stop(run.pid, run.process_start)
+    assert not is_running(run.pid, "another time")
+    assert not is_running(run.pid, None)
+
+
+def test_an_interrupted_launch_ends_the_run(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    spawned: list[subprocess.Popen[bytes]] = []
+    client = world.client()
+    spawn = client._spawn
+
+    def remember(*args: Any) -> subprocess.Popen[bytes]:
+        spawned.append(spawn(*args))
+        return spawned[-1]
+
+    def interrupted(*args: Any) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(client, "_spawn", remember)
+    monkeypatch.setattr(client, "_wait_started", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        client.launch(world.worktree, "slow")
+    assert spawned[0].poll() is not None
