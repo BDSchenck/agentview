@@ -1,4 +1,4 @@
-"""A stand-in for the ``claude`` CLI, shaped like what Phase 0 observed on Claude Code 2.1.332.
+"""A stand-in for the ``claude`` CLI, shaped like Claude Code 2.1.332's real output.
 
 It answers ``--help``, ``--bg``, ``agents --json --all``, ``stop`` and ``rm``, and keeps the
 session registry in a temporary Claude home up to date, the way Claude Code does.

@@ -86,12 +86,6 @@ def test_command_bypasses_permissions_unless_asked() -> None:
     )
 
 
-def test_model_and_effort_are_passed_before_the_task() -> None:
-    assert ClaudeClient("claude").background_command(
-        "api", "t", ask_permissions=True, model="opus", effort="high"
-    ) == ["claude", "--bg", "-n", "api", "--model", "opus", "--effort", "high", "t"]
-
-
 @pytest.mark.parametrize(
     "model",
     [

@@ -22,6 +22,7 @@ from conftest import (
     ESC,
     NOW,
     iso,
+    make_session,
     tool_result,
     tool_use,
     transcript_path,
@@ -32,10 +33,8 @@ from conftest import (
 SID = "00000000-0000-4000-8000-000000000001"
 
 
-def session(cwd: str, sid: str = SID) -> SessionRecord:
-    return SessionRecord(
-        sid, 1, Path(cwd), cwd, None, "interactive", "busy", None, None, None, None, "alive"
-    )
+def session(cwd: str) -> SessionRecord:
+    return make_session(cwd, SID)
 
 
 def summarize(home: Path, records: list[dict], cwd: str | None = None):
@@ -362,11 +361,8 @@ def test_finished_subagents_are_recent_but_not_running(claude_home: Path) -> Non
     write_jsonl(sub_dir / "agent-a1.jsonl", [tool_use("Grep", {"pattern": "x"})])
     (sub_dir / "agent-a1.meta.json").write_text(json.dumps({"finished": True}))
     os.utime(sub_dir / "agent-a1.jsonl", (NOW.timestamp(), NOW.timestamp()))
-    from agentview.model import SessionRecord
 
-    record = SessionRecord(
-        sid, 1, Path("/w"), "/w", None, "interactive", "busy", None, None, None, None, "alive"
-    )
+    record = make_session("/w", sid)
     reader = TranscriptReader(claude_home)
     ((sub, summary, running),) = reader.recent_subagents(record, parent, NOW)
     assert not running and summary.tools[0].tool == "Grep"
@@ -401,8 +397,6 @@ def test_unprobeable_exact_path_falls_back_to_search(
 ) -> None:
     import errno
 
-    from agentview.model import SessionRecord
-
     sid = "00000000-0000-4000-8000-000000000001"
     shortened = claude_home / "projects" / "shortened-slug"
     shortened.mkdir()
@@ -416,9 +410,7 @@ def test_unprobeable_exact_path_falls_back_to_search(
 
     monkeypatch.setattr(Path, "is_file", is_file)
     cwd = str(claude_home.parent / "very-long")
-    record = SessionRecord(
-        sid, 1, Path(cwd), cwd, None, "interactive", "busy", None, None, None, None, "alive"
-    )
+    record = make_session(cwd, sid)
     assert TranscriptReader(claude_home).locate(record) == shortened / f"{sid}.jsonl"
 
 

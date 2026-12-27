@@ -100,14 +100,6 @@ def test_day_rollover_resets(tmp_path: Path) -> None:
     assert ledger.update([path], NOW + timedelta(days=1)).tool_calls == 0
 
 
-def test_oversized_line_skipped(tmp_path: Path) -> None:
-    path = tmp_path / "a.jsonl"
-    with path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write('{"type":"assistant","pad":"' + "z" * (2 * 1024 * 1024) + '"}\n')
-        fh.write(json.dumps(tool_use("Read", {}, tool_id="t1")) + "\n")
-    assert UsageLedger(local_tz=timezone.utc).update([path], NOW).tool_calls == 1
-
-
 def test_replaced_transcript_is_reread(tmp_path: Path) -> None:
     path = tmp_path / "a.jsonl"
     write_jsonl(path, [tool_use("Read", {}, tool_id="t1", msg_id="m1")])

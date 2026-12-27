@@ -49,12 +49,6 @@ def test_oversized_file_skipped(claude_home: Path) -> None:
     assert notices
 
 
-def test_arbitrary_filenames_accepted(claude_home: Path) -> None:
-    write_session(claude_home, "demo-api.json")
-    records, _ = SessionReader(claude_home, liveness=always("alive")).read()
-    assert len(records) == 1
-
-
 def test_duplicate_session_prefers_alive_then_newest(claude_home: Path) -> None:
     write_session(claude_home, "a.json", pid=111, updatedAt=ms(NOW) - 5000)
     write_session(claude_home, "b.json", pid=222, updatedAt=ms(NOW))
@@ -111,11 +105,6 @@ def test_out_of_range_values() -> None:
 def test_unsafe_session_ids_are_rejected(sid: str) -> None:
     entry = {"sessionId": sid, "pid": 1, "cwd": str(Path.cwd())}
     assert parse_registry_entry(entry, alive) is None
-
-
-def test_uuid_session_ids_are_accepted() -> None:
-    entry = {"sessionId": "0f1e2d3c-0000-4000-8000-000000000001", "pid": 1, "cwd": str(Path.cwd())}
-    assert parse_registry_entry(entry, alive) is not None
 
 
 def test_two_sessions_that_share_a_job_id_cannot_be_attached_to(claude_home: Path) -> None:

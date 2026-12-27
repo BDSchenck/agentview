@@ -17,6 +17,13 @@ from typing import Any
 SESSION = "01a00000-0000-7000-8000-000000000001"
 
 
+def install(path: Path) -> Path:
+    """An executable at ``path`` that runs this file."""
+    path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{__file__}" "$@"\n')
+    path.chmod(0o755)
+    return path
+
+
 def say(kind: str, **fields: Any) -> None:
     print(json.dumps({"type": kind, **fields}), flush=True)
 
@@ -79,7 +86,7 @@ def main() -> int:
     if "quiet" not in task:
         say("item.started", item={"id": "item_1", "type": "command_execution"})
     if "crash" in task:
-        time.sleep(0.5)
+        time.sleep(0.1)
         os.kill(os.getpid(), signal.SIGKILL)
     if "slow" in task or "quiet" in task:
         time.sleep(60)

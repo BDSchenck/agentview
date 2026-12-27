@@ -296,7 +296,7 @@ def test_spawn_refuses_when_main_is_not_on_base(rig: Rig) -> None:
 
 
 def test_lock_refuses_once_its_wait_runs_out(rig: Rig) -> None:
-    rig.store.lock_wait = 0.3
+    rig.store.lock_wait = 0.1
     with rig.store.lock():
         out = rig.spawn()
     assert out.exit_code == EXIT_REFUSED and out.error.code == "lifecycle_locked"

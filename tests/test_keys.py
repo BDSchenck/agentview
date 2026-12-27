@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import io
+import threading
 from dataclasses import replace
-from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -13,8 +13,9 @@ from rich.console import Console
 from agentview import cli, keys
 from agentview.cli import _move, attach_command
 from agentview.keys import ESCAPE_WAIT, Decoder, Event, KeyReader
-from agentview.model import Agent, Snapshot, Today
+from agentview.model import Agent, Snapshot
 from agentview.render import render_layout
+from conftest import make_agent, make_snapshot, plain
 
 
 def parse(data: str) -> tuple[list[Event], str]:
@@ -282,26 +283,14 @@ def test_no_keys_without_an_interactive_stdin(monkeypatch: pytest.MonkeyPatch) -
 
 def agent(name: str, kind: str = "bg", status: str = "busy", job: str | None = "") -> Agent:
     session = f"{name.encode().hex()[:8]:0<8}-0000-4000-8000-000000000000"
-    return Agent(
+    return make_agent(
         id=session,
         job_id=session[:8] if job == "" else job,
-        pid=1,
         name=name,
-        color="cyan",
         kind=kind,
-        liveness="alive",
-        status=status,  # type: ignore[arg-type]
+        status=status,
         status_text=status,
-        status_since=None,
-        waiting_for=None,
         cwd=Path("/tmp"),
-        repo_id=None,
-        worktree_id=None,
-        latest_prompt=None,
-        latest_prompt_at=None,
-        last_activity_at=None,
-        started_at=None,
-        subagents=(),
     )
 
 
@@ -354,21 +343,10 @@ def test_selection_moves_through_the_list_and_stops_at_the_ends() -> None:
 
 def test_layout_maps_rows_to_agents_and_highlights_one() -> None:
     agents = (agent("agentmanager", "interactive"), agent("api"), agent("docs"))
-    snapshot = Snapshot(
-        schema_version=1,
-        generated_at=datetime(2026, 1, 15, 12, tzinfo=timezone.utc),
-        demo=True,
-        agents=agents,
-        activity=(),
-        repos=(),
-        today=Today(date(2026, 1, 15), agents=3, tool_calls=0, tokens_in=0, tokens_out=0),
-        notices=(),
-    )
+    snapshot = make_snapshot(agents, demo=True)
     docs = agents[2]
     renderable, rows = render_layout(snapshot, width=80, height=30, watch=True, selected=docs.id)
-    console = Console(width=80, file=io.StringIO(), record=True, color_system=None)
-    console.print(renderable)
-    lines = console.export_text().splitlines()
+    lines = plain(renderable, 80).splitlines()
     assert sorted(rows.values()) == sorted(a.id for a in agents)
     for row, agent_id in rows.items():
         name = next(a.name for a in agents if a.id == agent_id)
@@ -382,28 +360,30 @@ def test_layout_maps_rows_to_agents_and_highlights_one() -> None:
 
 
 def test_hints_shorten_instead_of_vanishing_and_keys_are_only_offered_when_readable() -> None:
-    snapshot = Snapshot(
-        schema_version=1,
-        generated_at=datetime(2026, 1, 15, 12, tzinfo=timezone.utc),
-        demo=True,
-        agents=(agent("docs"),),
-        activity=(),
-        repos=(),
-        today=Today(date(2026, 1, 15), agents=1, tool_calls=0, tokens_in=0, tokens_out=0),
-        notices=(),
-    )
+    snapshot = make_snapshot((agent("docs"),), demo=True)
 
     def footer(**options) -> str:
         renderable, _ = render_layout(snapshot, width=60, height=20, watch=True, **options)
-        console = Console(width=60, file=io.StringIO(), record=True, color_system=None)
-        console.print(renderable)
-        return console.export_text().splitlines()[-2]
+        return plain(renderable, 60).splitlines()[-2]
 
     long = footer(hint="claude attach ended with exit code 1 after a very long explanation")
     assert (
         long.startswith("TODAY") and "claude attach ended" in long and long.rstrip().endswith("…")
     )
     assert "Ctrl+C to exit" in footer(keys=False) and "Enter open" not in footer(keys=False)
+
+
+def settled() -> list[Event]:
+    """No key, once the collection that was started has ended."""
+    for thread in threading.enumerate():
+        if thread.name == "agentview-collect":
+            thread.join(5)
+    return []
+
+
+@pytest.fixture
+def fast_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "WATCH_PAUSE", 0.001)
 
 
 class _Reader:
@@ -425,11 +405,9 @@ class _Reader:
 
 @pytest.mark.parametrize("event", [Event("enter"), Event("click", 1, 3)])
 def test_a_press_that_arrives_with_a_resize_opens_nothing(
-    monkeypatch: pytest.MonkeyPatch, event: Event
+    monkeypatch: pytest.MonkeyPatch, fast_loop: None, event: Event
 ) -> None:
     """The row map is the old screen's: the agent under the pointer may not be shown any more."""
-    from agentview import cli
-
     console = Console(width=80, height=24, file=io.StringIO(), force_terminal=True)
     snapshot = object()
     opened: list[str] = []
@@ -444,7 +422,7 @@ def test_a_press_that_arrives_with_a_resize_opens_nothing(
         return [event]
 
     monkeypatch.setattr(keys, "KeyReader", _Reader)
-    monkeypatch.setattr(_Reader, "script", [[], [], [], [], resize, [], [Event("quit")]])
+    monkeypatch.setattr(_Reader, "script", [settled, [], resize, [], [Event("quit")]])
     monkeypatch.setattr(
         cli, "_run_attached", lambda command: pytest.fail("opened the wrong session")
     )
@@ -459,21 +437,10 @@ def test_a_press_that_arrives_with_a_resize_opens_nothing(
 
 
 def test_every_agent_can_be_selected_and_clicked_on_a_small_screen(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fast_loop: None
 ) -> None:
-    from agentview import cli
-
     agents = tuple(agent(f"w{i:02d}") for i in range(20))
-    snapshot = Snapshot(
-        schema_version=1,
-        generated_at=datetime(2026, 1, 15, 12, tzinfo=timezone.utc),
-        demo=True,
-        agents=agents,
-        activity=(),
-        repos=(),
-        today=Today(date(2026, 1, 15), agents=20, tool_calls=0, tokens_in=0, tokens_out=0),
-        notices=(),
-    )
+    snapshot = make_snapshot(agents, demo=True)
     ids = [a.id for a in agents]
     assert len(set(ids)) == 20
     screens: list[tuple[str | None, cli.Screen]] = []
@@ -487,7 +454,15 @@ def test_every_agent_can_be_selected_and_clicked_on_a_small_screen(
         return [Event("click", 1, min(screens[-1][1].rows))]
 
     down, up = [Event("down")], [Event("up")]
-    script = [*[[]] * 10, *[down] * 20, up, click_the_first_row, [Event("escape")], [Event("quit")]]
+    script = [
+        settled,
+        [],
+        *[down] * 20,
+        up,
+        click_the_first_row,
+        [Event("escape")],
+        [Event("quit")],
+    ]
     monkeypatch.setattr(keys, "KeyReader", _Reader)
     monkeypatch.setattr(_Reader, "script", script)
     console = Console(width=80, height=24, file=io.StringIO(), force_terminal=True)
@@ -508,13 +483,10 @@ def test_every_agent_can_be_selected_and_clicked_on_a_small_screen(
 
 
 def test_coming_back_from_a_session_never_runs_two_collectors(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fast_loop: None
 ) -> None:
-    import threading
     from contextlib import nullcontext
     from types import SimpleNamespace
-
-    from agentview import cli
 
     docs = agent("docs")
     release = threading.Event()
@@ -541,14 +513,14 @@ def test_coming_back_from_a_session_never_runs_two_collectors(
         return [Event("click", 1, 3)]  # while the second collector is blocked
 
     reader = type("R", (_Reader,), {"suspend": lambda self: nullcontext()})
-    reader.script = [*[[]] * 10, until_collecting, [], [], [Event("quit")]]  # type: ignore[attr-defined]
+    reader.script = [settled, [], until_collecting, [], [], [Event("quit")]]  # type: ignore[attr-defined]
     monkeypatch.setattr(keys, "KeyReader", reader)
     monkeypatch.setattr(cli, "_run_attached", lambda command: None)  # returns at once
     console = Console(width=80, height=24, file=io.StringIO(), force_terminal=True)
     cli.run_watch(
         console,
         collect,  # type: ignore[arg-type]
-        0.2,
+        0.0,
         lambda *a: cli.Screen("x", {3: docs.id}),
         lambda a: ["claude"],
     )
@@ -559,20 +531,9 @@ def test_coming_back_from_a_session_never_runs_two_collectors(
 def test_keys_are_not_offered_in_the_split_demo_when_they_cannot_be_read() -> None:
     from agentview.demo.manager_pane import Conversation, layout_with_manager
 
-    snapshot = Snapshot(
-        schema_version=1,
-        generated_at=datetime(2026, 1, 15, 12, tzinfo=timezone.utc),
-        demo=True,
-        agents=(agent("docs"),),
-        activity=(),
-        repos=(),
-        today=Today(date(2026, 1, 15), agents=1, tool_calls=0, tokens_in=0, tokens_out=0),
-        notices=(),
-    )
+    snapshot = make_snapshot((agent("docs"),), demo=True)
     for width in (156, 70):  # split, and the narrow fallback
         shown, *_ = layout_with_manager(
             snapshot, Conversation((), False), width=width, height=30, keys=False
         )
-        console = Console(width=width, file=io.StringIO(), record=True, color_system=None)
-        console.print(shown)
-        assert "Enter open" not in console.export_text()
+        assert "Enter open" not in plain(shown, width)

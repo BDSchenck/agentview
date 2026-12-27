@@ -22,7 +22,7 @@ from agentview.errors import EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE
 from agentview.managed import ManagedStore, RecordError, codex_names
 from agentview.sources.codex import CodexReader, Occupant
 from conftest import commit_file, git, write_session
-from fakecodex import SESSION
+from fakecodex import SESSION, install
 from rig import Rig
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Codex agents are Linux-only")
@@ -36,16 +36,12 @@ class CodexRig(Rig):
         self.codex_home.mkdir()
         self.log = root / "codex.log"
         self.runs = root / "runs"
-        executable = root / "codex"
-        script = Path(__file__).with_name("fakecodex.py")
-        executable.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
-        executable.chmod(0o755)
         env = {
             **os.environ,
             "CODEX_HOME": str(self.codex_home),
             "FAKE_CODEX_LOG": str(self.log),
         }
-        self.codex = CodexClient(str(executable), env=env, runs=self.runs, settle=0.2)
+        self.codex = CodexClient(str(install(root / "codex")), env=env, runs=self.runs, settle=0.2)
 
     def sessions(self) -> CodexReader:
         return CodexReader(self.codex_home)

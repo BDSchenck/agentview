@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from rich.console import Console, RenderableType
 
 from agentview.demo.world import _remove_tree
+from agentview.model import Agent, SessionRecord, Snapshot, Today, Worktree
 from agentview.paths import project_slug
 
 if TYPE_CHECKING:
@@ -119,6 +122,98 @@ def tool_result(at: datetime = NOW, tool_id: str = "toolu_1") -> dict[str, Any]:
             "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": "ok"}],
         },
     }
+
+
+# --------------------------------------------------------------------------- the model
+
+
+def make_session(cwd: str, session_id: str) -> SessionRecord:
+    """A live, busy session as the registry has it."""
+    return SessionRecord(
+        session_id=session_id,
+        pid=1,
+        cwd=Path(cwd),
+        cwd_raw=cwd,
+        name=None,
+        kind="interactive",
+        raw_status="busy",
+        waiting_for=None,
+        started_at=None,
+        updated_at=None,
+        status_updated_at=None,
+        liveness="alive",
+    )
+
+
+def make_agent(**fields: Any) -> Agent:
+    values = dict(
+        id="a",
+        pid=1,
+        name="api",
+        color="blue",
+        kind="interactive",
+        liveness="alive",
+        status="busy",
+        status_text="editing",
+        status_since=None,
+        waiting_for=None,
+        cwd=Path("/r/api"),
+        repo_id=None,
+        worktree_id=None,
+        latest_prompt=None,
+        latest_prompt_at=None,
+        last_activity_at=None,
+        started_at=None,
+        subagents=(),
+    )
+    return Agent(**{**values, **fields})
+
+
+def make_worktree(name: str, **fields: Any) -> Worktree:
+    values = dict(
+        id=f"/r/{name}",
+        repo_id="/r/.git",
+        path=Path(f"/r/{name}"),
+        label=name,
+        branch=f"feat/{name}",
+        head_sha="abcdef1234567",
+        is_main=False,
+        is_bare=False,
+        is_detached=False,
+        is_prunable=False,
+        ahead=2,
+        behind=1,
+        added=8,
+        deleted=1,
+        changed=1,
+        untracked=0,
+        last_commit_at=NOW,
+        agent_ids=(),
+        shared=False,
+        stale=False,
+    )
+    return Worktree(**{**values, **fields})
+
+
+def make_snapshot(agents: Sequence[Agent] = (), **fields: Any) -> Snapshot:
+    values = dict(
+        schema_version=1,
+        generated_at=NOW,
+        demo=False,
+        agents=tuple(agents),
+        activity=(),
+        repos=(),
+        today=Today(NOW.date(), len(agents), 0, 0, 0),
+        notices=(),
+    )
+    return Snapshot(**{**values, **fields})
+
+
+def plain(renderable: RenderableType, width: int) -> str:
+    """What a terminal without colours shows. Any escape in it can only have come from the data."""
+    console = Console(width=width, record=True, file=io.StringIO(), color_system=None)
+    console.print(renderable)
+    return console.export_text()
 
 
 # --------------------------------------------------------------------------- git helpers

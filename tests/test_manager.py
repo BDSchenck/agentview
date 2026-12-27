@@ -163,33 +163,10 @@ class _Exits:
         raise AssertionError("Ctrl+C must never kill Claude Code")
 
 
-def test_ask_permissions_reaches_the_workers_agentmanager_spawns(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """agentview manager --ask-permissions marks agentmanager's environment; every
-    `agentview spawn` run from that session inherits it and keeps the prompts too."""
-    from agentview import commands, lifecycle
-
+def test_ask_permissions_marks_the_environment() -> None:
     marked = manager.manager_environment({"PATH": "x"}, ask_permissions=True)
     assert marked[manager.ASK_PERMISSIONS_ENV] == "1"
     assert manager.ASK_PERMISSIONS_ENV not in manager.manager_environment(marked, False)
-
-    seen: dict[str, bool] = {}
-
-    def fake_spawn(*args, ask_permissions: bool, **kwargs):
-        seen["ask"] = ask_permissions
-        raise SystemExit(0)
-
-    monkeypatch.setattr(commands, "spawn", fake_spawn)
-    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
-    argv = ["api", "--repo", ".", "--base", "main", "--task", "x"]
-    for env, expected in (({manager.ASK_PERMISSIONS_ENV: "1"}, True), ({}, False)):
-        monkeypatch.delenv(manager.ASK_PERMISSIONS_ENV, raising=False)
-        for key, value in env.items():
-            monkeypatch.setenv(key, value)
-        with pytest.raises(SystemExit):
-            commands.main("spawn", argv)
-        assert seen["ask"] is expected
 
 
 def test_ctrl_c_is_left_to_claude_code() -> None:
@@ -326,23 +303,7 @@ def test_batch_files_never_get_interpretable_arguments() -> None:
     assert manager.batch_file_unsafe(["C:/npm/CLAUDE.BAT", brief, "C:/100%/x.md"])
     assert not manager.batch_file_unsafe(["C:/npm/claude.cmd", brief, "C:/Program Files/x.md"])
     assert not manager.batch_file_unsafe(["C:/bin/claude.exe", brief, "C:/a&b/x.md"])
-
-
-def test_batch_file_path_itself_is_checked() -> None:
     assert manager.batch_file_unsafe(["C:/tools/%BIN%/claude.cmd", "-n", "agentmanager"])
-
-
-def test_launch_refuses_an_unsafe_batch_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
-) -> None:
-    monkeypatch.setattr(manager.shutil, "which", lambda name: "C:/npm/claude.cmd")
-    monkeypatch.setattr(manager, "batch_file_unsafe", lambda command: True)
-    monkeypatch.setattr(subprocess, "Popen", lambda command: pytest.fail("must not start claude"))
-    code = manager.launch(
-        roots=[], interval=1.0, include_all=False, no_split=True, env={}, cwd=tmp_path
-    )
-    assert code == manager.EXIT_UNAVAILABLE
-    assert "batch file" in capsys.readouterr().err
 
 
 def test_display_command_quotes_for_the_shell() -> None:

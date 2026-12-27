@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import io
-
 import pytest
-from rich.console import Console
 
 from agentview import cli
 from agentview.demo import DemoWorld
@@ -18,6 +15,7 @@ from agentview.demo.manager_pane import (
     render_with_manager,
     status_line,
 )
+from conftest import plain
 
 
 @pytest.fixture(scope="module")
@@ -42,9 +40,7 @@ def frames():
 
 
 def text(renderable, width: int = 156) -> str:
-    console = Console(width=width, file=io.StringIO(), record=True, color_system=None)
-    console.print(renderable)
-    return console.export_text()
+    return plain(renderable, width)
 
 
 def test_conversation_follows_the_story(frames) -> None:
