@@ -446,6 +446,7 @@ def layout_with_manager(
     hint: str | None = None,
     keys: bool = True,
     watch: bool = True,
+    top: str | None = None,
 ) -> tuple[RenderableType, dict[int, str], int]:
     """The two panes, which screen row shows which agent, and the readout's first column.
 
@@ -468,6 +469,7 @@ def layout_with_manager(
             selected=selected_id,
             hint=hint,
             keys=keys,
+            top=top,
         )
         return alone, alone_rows, 0
     lines = height if height is not None else 42
@@ -493,6 +495,7 @@ def layout_with_manager(
             selected=selected_id,
             hint=hint,
             keys=keys,
+            top=top,
         )
     grid.add_row(left, divider, _indent(right))
     return grid, rows, pane + 2

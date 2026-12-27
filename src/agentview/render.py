@@ -16,12 +16,24 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.text import Text
 
 from agentview.colors import AGENT_STYLES
-from agentview.model import ATTENTION_ORDER, Agent, Outcome, Repo, Snapshot, Worktree, attention
+from agentview.model import (
+    ATTENTION_ORDER,
+    QUIET_AFTER,
+    Activity,
+    Agent,
+    Outcome,
+    Repo,
+    Snapshot,
+    Worktree,
+    attention,
+)
 from agentview.paths import sanitize_display as _safe
+from agentview.snapshot import MANAGER_NAME
 
 WIDE = 100
 NARROW = 60
@@ -190,6 +202,7 @@ class _Renderer:
         selected: str | None = None,
         hint: str | None = None,
         keys: bool = True,
+        top: str | None = None,
     ) -> None:
         self.snap = snapshot
         self.width = width
@@ -197,6 +210,7 @@ class _Renderer:
         self.watch = watch
         self.show_header = header
         self.selected = selected  # the highlighted agent's id
+        self.top = top  # the first agent of the last frame, where a scrolled list stays
         self.hint = hint  # a short message in place of the key hint
         self.keys = keys  # False when keys cannot be read: then only the exit key is shown
         # id() of each agent's first line -> (that line, kept alive so the id stays unique, agent id)
@@ -232,20 +246,36 @@ class _Renderer:
         while len(parts) > 1 and left.cell_len + right.cell_len + 2 > self.width:
             parts.pop()  # the counts come first and go last
             left = separator.join(parts)
+        if left.cell_len > self.width:
+            left = self.wants(brief=True)
+            if left.cell_len > self.width:  # drop whole counts, never cut one in two
+                cut = left.plain.rfind(", ", 0, self.width - 1)
+                left = Text.assemble(left[: cut + 2], ("…", DIM))
         gap = self.width - left.cell_len - right.cell_len
         if gap < 2:
             return _clip(left, self.width)
         return Text.assemble(left, " " * gap, right)
 
-    def wants(self) -> Text:
-        """``2 need you, 1 failed, 1 ready to review, 3 working``, without the zeros."""
-        counts = Counter(attention(a) for a in self.snap.agents)
+    def wants(self, brief: bool = False) -> Text:
+        """``2 need you, 1 failed, 1 ready to review, 2 to check, 3 working, 1 to close``, without
+        the zeros. agentmanager coordinates the work, so it is not counted as working."""
+        counts = Counter(
+            wanted
+            for a in self.snap.agents
+            if (wanted := attention(a)) != "working" or a.name != MANAGER_NAME
+        )
         need = counts["needs_you"]
         shown = [
             (need, "needs you" if need == 1 else "need you", WARN),
             (counts["failed"], "failed", OUTCOME_STYLES["failed"]),
-            (counts["ready_to_review"], "ready to review", OUTCOME_STYLES["ready_to_review"]),
+            (
+                counts["ready_to_review"],
+                "to review" if brief else "ready to review",
+                OUTCOME_STYLES["ready_to_review"],
+            ),
+            (counts["to_check"], "to check", OUTCOME_STYLES["uncommitted_work"]),
             (counts["working"], "working", ""),
+            (counts["to_close"], "to close", DIM),
         ]
         return Text(", ").join(Text(f"{n} {word}", style=style) for n, word, style in shown if n)
 
@@ -305,19 +335,52 @@ class _Renderer:
         text = _safe(agent.status_text)
         if agent.outcome and agent.outcome_text and agent.status not in ("busy", "waiting"):
             words = "between steps" if agent.outcome == "working" else _safe(agent.outcome_text)
-            if len(words) > self.layout.status:
+            style = OUTCOME_STYLES.get(agent.outcome, DIM)
+            commits, uncommitted = self._left_behind(agent)
+            if commits or uncommitted:
+                words = self._ended_with(words, commits, uncommitted)
+                style = "yellow" if agent.outcome == "stopped" else style
+            elif len(words) > self.layout.status:
                 words = SHORT_OUTCOME.get(agent.outcome, words)
-            age = f" {format_age(agent.status_since, self.now)}" if agent.status_since else ""
-            if len(words + age) <= self.layout.status:
-                words += age
-            return Text(words, style=OUTCOME_STYLES.get(agent.outcome, DIM))
+            return Text(self._with_age(words, agent.status_since), style=style)
         if agent.status == "waiting":
-            return Text(text, style=WARN)
+            return Text(self._with_age(text, agent.status_since), style=WARN)
         if agent.status == "idle":
             return Text(f"idle {format_age(agent.status_since, self.now)}", style=DIM)
         if agent.status in ("dead", "unknown"):
             return Text(text, style=DIM)
+        if agent.quiet_since and self.now - agent.quiet_since > QUIET_AFTER:
+            # Not "stuck": a long build is just as silent.
+            quiet = Text(f"quiet {format_age(agent.quiet_since, self.now)}", style="yellow")
+            beside = Text.assemble(text, (" · ", DIM), quiet)
+            return beside if beside.cell_len <= self.layout.status else quiet
         return Text(text)
+
+    def _with_age(self, words: str, since: datetime | None) -> str:
+        """``words`` and how long ago that began, if it is known and there is room."""
+        aged = f"{words} {format_age(since, self.now)}" if since else words
+        return aged if len(aged) <= self.layout.status else words
+
+    def _left_behind(self, agent: Agent) -> tuple[int, bool]:
+        """What a stopped or failed agent's own worktree still holds: the number of unmerged
+        commits, and whether there is uncommitted work."""
+        found = self.worktrees.get(agent.worktree_id or "")
+        if agent.outcome not in ("stopped", "failed") or found is None or found[1].is_main:
+            return 0, False
+        wt = found[1]
+        return wt.unmerged or 0, bool(wt.changed or wt.untracked)
+
+    def _ended_with(self, ended: str, commits: int, uncommitted: bool) -> str:
+        """``stopped, 2 commits left``, in the most telling words that fit the status column."""
+        counted = f"{commits} commit{'s' if commits != 1 else ''}"
+        if commits and uncommitted:
+            options = [f"{ended}, commits + changes"]
+        elif commits:
+            options = [f"{ended}, {counted} left", f"{ended}, {counted}"]
+        else:
+            options = [f"{ended}, uncommitted work", f"{ended}, uncommitted"]
+        options += [f"{ended}, work remains", f"{ended} w/ work"]
+        return next((o for o in options if len(o) <= self.layout.status), options[-1])
 
     def _details_of(self, agent: Agent, brief: bool) -> list[Text]:
         """What an agent was asked, what it is asking and what it reported, a line each;
@@ -329,6 +392,11 @@ class _Renderer:
             lines.append(Text("  ? " + _safe(question), style="yellow"))
         elif agent.result:  # its own words, not a verdict on them
             lines.append(Text("  reported: " + _safe(agent.result)))
+        commits, uncommitted = self._left_behind(agent)
+        if (commits or uncommitted) and not brief:  # briefly, the status says it
+            left = [f"{commits} unmerged commit{'s' if commits != 1 else ''}"] if commits else []
+            left += ["uncommitted work"] if uncommitted else []
+            lines.append(Text("  left: " + ", ".join(left), style="yellow"))
         latest = agent.latest_prompt
         if agent.task:
             asked = [Text("  › " + _safe(agent.task), style=DIM)]
@@ -379,6 +447,15 @@ class _Renderer:
 
     # ---------------------------------------------------------------- activity
 
+    def _activity_name(self, act: Activity) -> str:
+        """``agent/subagent``, or only the subagent's own name where both do not fit: the colour
+        already says whose it is."""
+        label = _safe(act.agent_name)
+        parent = self.agents.get(act.session_id)
+        if act.subagent_id is None or parent is None or cell_len(label) <= self.layout.act_agent:
+            return label
+        return label.removeprefix(_safe(parent.name) + "/")
+
     def activity_lines(self, limit: int) -> list[Text]:
         lay = self.layout
         lines: list[Text] = []
@@ -395,7 +472,7 @@ class _Renderer:
             line = Text.assemble(
                 (format_age(act.timestamp, self.now).rjust(4), DIM),
                 "  ",
-                _cell(_safe(act.agent_name), lay.act_agent, AGENT_STYLES[act.agent_color]),
+                _cell(self._activity_name(act), lay.act_agent, AGENT_STYLES[act.agent_color]),
                 "  ",
                 _cell(_safe(act.tool), lay.act_tool),
                 "  ",
@@ -607,13 +684,43 @@ class _Renderer:
             trees = self.worktree_groups(compact=True)
         if _size(agents) + _size(trees) > available:
             agents = self.agent_groups(brief=True)
-        agent_budget = max(available - _size(trees), available * 55 // 100)
+        # WORKTREES gives up its lines, down to one, before any agent is hidden.
+        agent_budget = max(available - _size(trees), available * 55 // 100, len(agents))
         agent_budget = min(max(agent_budget, 1), available - 1)
         if _size(agents) > agent_budget:
             agents = self._most_urgent_in_brief(agents, available - _size(trees))
-        agent_lines = _take(agents, agent_budget, "agents")
+        if _size(agents) > agent_budget:  # not even a line each
+            agent_lines = self._scrolled([group[0] for group in agents], agent_budget)
+        else:
+            agent_lines = [line for group in agents for line in group]
         tree_lines = _take(trees, available - max(len(agent_lines), 1), "repos")
         return agent_lines, tree_lines
+
+    def _scrolled(self, rows: list[Text], budget: int) -> list[Text]:
+        """The part of a list one line per agent that keeps the selected one on screen, moved as
+        little as possible since the last frame. Without a selection: the most urgent."""
+        ids = [a.id for a in self.snap.agents]
+        chosen = ids.index(self.selected) if self.selected in ids else None
+        if budget < 3:  # no room for a note at both ends
+            shown = [rows[chosen or 0]] if chosen is not None or budget > 1 else []
+            note = Text(f"… {len(rows) - len(shown)} more agents", style=DIM)
+            return [*shown, note][:budget]
+        start = ids.index(self.top) if chosen is not None and self.top in ids else 0
+        start = min(start, chosen or 0, len(rows) - (budget - 1))
+        while True:
+            if start == 1:
+                start = 0  # the note would take the only hidden agent's line
+            room = budget - (1 if start else 0)
+            end = len(rows) if len(rows) - start <= room else start + room - 1
+            if chosen is None or chosen < end:
+                break
+            start += 1 if start else 2
+        shown = rows[start:end]
+        if start:
+            shown.insert(0, Text(f"… {start} more above", style=DIM))
+        if end < len(rows):
+            shown.append(Text(f"… {len(rows) - end} more agents", style=DIM))
+        return shown
 
 
 def _size(groups: list[list[Text]]) -> int:
@@ -657,13 +764,16 @@ def render_snapshot(
     selected: str | None = None,
     hint: str | None = None,
     keys: bool = True,
+    top: str | None = None,
 ) -> RenderableType:
     """Render a snapshot for a terminal ``width`` columns wide.
 
     With ``height`` set (watch mode and the demo recorder) the output is clipped to fit and
     TODAY is pinned to the bottom row. ``header=False`` drops the summary line, as the
     side-by-side demo does, so AGENTS comes first. ``selected`` highlights one agent's row and
-    ``hint`` replaces the key hint (watch mode) with a short message.
+    ``hint`` replaces the key hint (watch mode) with a short message. When there are more agents
+    than lines, the list scrolls to the selected one; ``top`` is the first agent the last frame
+    showed, so that it scrolls no further than it must.
     """
     return render_layout(
         snapshot,
@@ -674,6 +784,7 @@ def render_snapshot(
         selected=selected,
         hint=hint,
         keys=keys,
+        top=top,
     )[0]
 
 
@@ -687,8 +798,9 @@ def render_layout(
     selected: str | None = None,
     hint: str | None = None,
     keys: bool = True,
+    top: str | None = None,
 ) -> tuple[RenderableType, dict[int, str]]:
     """:func:`render_snapshot`, plus which row (0-based) shows which agent, for clicks."""
-    renderer = _Renderer(snapshot, width, height, watch, header, selected, hint, keys)
+    renderer = _Renderer(snapshot, width, height, watch, header, selected, hint, keys, top)
     renderable = renderer.render()
     return renderable, renderer.rows

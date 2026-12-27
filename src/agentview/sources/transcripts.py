@@ -128,6 +128,21 @@ def _first_line(text: str) -> str:
     return text
 
 
+# ``cd PATH`` and what separates it from the next command; PATH may be quoted or escaped.
+_LEADING_CD = re.compile(
+    r"""\s*cd[ \t]+(?:"[^"]*"|'[^']*'|\\.|[^\s;&|<>()'"\\])+[ \t]*(?:&&|;(?!;)|\r?\n)(?:\s|\\\r?\n)*"""
+)
+
+
+def without_leading_cd(command: str) -> str:
+    """The command after any leading ``cd PATH &&`` (or ``;``, or a newline), which hides what
+    an agent really runs. A ``cd`` with nothing after it is kept."""
+    start = 0
+    while (found := _LEADING_CD.match(command, start)) and command[found.end() :].strip():
+        start = found.end()
+    return command[start:]
+
+
 def activity_target(tool: str, tool_input: Mapping[str, Any]) -> tuple[str, ActivityKind]:
     """What a tool call acts on, for the ACTIVITY feed."""
 
@@ -141,7 +156,8 @@ def activity_target(tool: str, tool_input: Mapping[str, Any]) -> tuple[str, Acti
     if tool in _SHELL_TOOLS:
         command = pick("command")
         if command:
-            return sanitize_display(_first_line(command), limit=MAX_TARGET_CHARS), "command"
+            shown = _first_line(without_leading_cd(command))
+            return sanitize_display(shown, limit=MAX_TARGET_CHARS), "command"
     elif tool in _FILE_TOOLS:
         path = pick("file_path", "notebook_path", "path")
         if path:
@@ -511,6 +527,16 @@ class TranscriptReader:
             return _subagents_in(parent_path.parent / session_id)
         except OSError:
             return []
+
+    def subagents_written_at(self, parent_path: Path, session_id: str) -> datetime | None:
+        """When any of a session's subagents, running or finished, last wrote its transcript."""
+        written: list[datetime] = []
+        for path in self.subagent_files(parent_path, session_id):
+            try:
+                written.append(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc))
+            except (OSError, OverflowError, ValueError):
+                continue
+        return max(written, default=None)
 
     def project_folders(self) -> tuple[list[Path], bool]:
         """The project folders, and whether all of them could be listed."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -339,6 +340,36 @@ def test_the_urgent_come_first(world: World, tmp_path: Path) -> None:
     assert [attention(a) for a in agents.values()][1:] == [
         "needs_you", "failed", "ready_to_review", "working", "rest",
     ]  # fmt: skip
+
+
+def test_loose_ends_come_before_working_agents_and_merged_ones_after(
+    world: World, tmp_path: Path
+) -> None:
+    world.job(1, world.repo, live="idle")
+    world.job(2, world.repo, "working", live="busy")
+    world.job(3, world.tree)
+    world.job(4, world.repo, "stopped", live="idle")
+    merged = tmp_path / "harbor-merged"
+    git(world.repo, "worktree", "add", "-q", "-b", "agentview/merged", str(merged))
+    commit_file(merged, "a.txt", "x\n", "work")
+    git(world.repo, "merge", "-q", "--ff-only", "agentview/merged")
+    world.job(5, merged)
+    assert [(a.name, attention(a)) for a in world.agents().values()] == [
+        ("job4", "to_check"),
+        ("job3", "to_check"),
+        ("job2", "working"),
+        ("job5", "to_close"),
+        ("job1", "rest"),
+    ]
+
+
+def test_how_long_a_blocked_agent_has_waited_is_never_guessed(world: World) -> None:
+    asked = NOW - timedelta(hours=6)
+    world.job(1, world.tree, "blocked", records=[user_prompt("Go", asked)])
+    agent = world.agents()["job1"]  # its process has ended: its last record is the question
+    assert (agent.outcome, agent.status_since) == ("needs_you", asked)
+    write_session(world.home, "1.json", sessionId=sid(1), kind="bg", cwd=str(world.tree), name="job1", status="waiting", statusUpdatedAt=None)  # fmt: skip
+    assert world.agents()["job1"].status_since is None  # updatedAt may be for something else
 
 
 def test_json_has_the_new_facts(world: World) -> None:

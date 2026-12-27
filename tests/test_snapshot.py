@@ -331,3 +331,31 @@ def test_json_is_complete_and_serialisable(world) -> None:
     assert agent["status_text"] == "running tests"
     assert "\\" not in agent["cwd"]
     assert "\x1b" not in text
+
+
+def test_quiet_since_is_the_last_sign_of_the_agent_or_its_subagents(world) -> None:
+    home, repo, _ = world
+    began = NOW - timedelta(minutes=50)
+    records = [tool_use("Bash", {"command": "make"}, NOW - timedelta(minutes=40))]
+    fields = dict(name="a", updatedAt=ms(began), statusUpdatedAt=ms(began))
+    sid = add_agent(home, 1, repo, records=records, **fields)
+
+    def quiet():
+        (agent,) = build(home).agents
+        return agent.quiet_since
+
+    assert quiet() == NOW - timedelta(minutes=40)
+    # A subagent that wrote 20 minutes ago is no longer listed as running, but it counts.
+    sub = transcript_path(home, str(repo), sid).parent / sid / "subagents" / "agent-1.jsonl"
+    sub.parent.mkdir(parents=True)
+    write_jsonl(sub, [user_prompt("look")])
+    wrote = NOW - timedelta(minutes=20)
+    os.utime(sub, (wrote.timestamp(), wrote.timestamp()))
+    assert quiet() == wrote
+    # Back to work after a long rest: the old transcript does not make it quiet.
+    add_agent(home, 1, repo, records=records, **{**fields, "statusUpdatedAt": ms(NOW)})
+    assert quiet() == NOW
+    add_agent(home, 1, repo, records=records, **fields, status="idle")
+    assert quiet() is None
+    add_agent(home, 1, repo, **fields)  # nothing recorded: silence cannot be told
+    assert quiet() is None

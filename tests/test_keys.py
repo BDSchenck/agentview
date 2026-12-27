@@ -308,11 +308,11 @@ def test_attach_command_opens_background_agents_only() -> None:
     assert isinstance(unsafe, str) and "batch file" in unsafe
 
 
-def test_selection_moves_between_rows_and_stops_at_the_ends() -> None:
-    rows = {3: "a", 5: "b", 9: "c"}
+def test_selection_moves_through_the_list_and_stops_at_the_ends() -> None:
+    rows = ["a", "b", "c"]
     assert _move(rows, None, 1) == "a" and _move(rows, None, -1) == "c"
     assert _move(rows, "a", 1) == "b" and _move(rows, "c", 1) == "c"
-    assert _move(rows, "a", -1) == "a" and _move({}, "a", 1) is None
+    assert _move(rows, "a", -1) == "a" and _move([], "a", 1) is None
 
 
 def test_layout_maps_rows_to_agents_and_highlights_one() -> None:
@@ -419,6 +419,55 @@ def test_a_press_that_arrives_with_a_resize_opens_nothing(
         lambda a: opened.append(a.name) or "opened",  # type: ignore[arg-type,func-returns-value]
     )
     assert opened == []
+
+
+def test_every_agent_can_be_selected_and_clicked_on_a_small_screen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentview import cli
+
+    agents = tuple(agent(f"w{i:02d}") for i in range(20))
+    snapshot = Snapshot(
+        schema_version=1,
+        generated_at=datetime(2026, 1, 15, 12, tzinfo=timezone.utc),
+        demo=True,
+        agents=agents,
+        activity=(),
+        repos=(),
+        today=Today(date(2026, 1, 15), agents=20, tool_calls=0, tokens_in=0, tokens_out=0),
+        notices=(),
+    )
+    ids = [a.id for a in agents]
+    assert len(set(ids)) == 20
+    screens: list[tuple[str | None, cli.Screen]] = []
+    opened: list[str] = []
+
+    def frame(shown: Snapshot, width: int, height: int, view: cli.View) -> cli.Screen:
+        screens.append((view.selected, cli._readout(shown, width, height, view)))
+        return screens[-1][1]
+
+    def click_the_first_row() -> list[Event]:
+        return [Event("click", 1, min(screens[-1][1].rows))]
+
+    down, up = [Event("down")], [Event("up")]
+    script = [*[[]] * 10, *[down] * 20, up, click_the_first_row, [Event("escape")], [Event("quit")]]
+    monkeypatch.setattr(keys, "KeyReader", _Reader)
+    monkeypatch.setattr(_Reader, "script", script)
+    console = Console(width=80, height=24, file=io.StringIO(), force_terminal=True)
+    cli.run_watch(
+        console, lambda: snapshot, 1000, frame, lambda a: opened.append(a.id) or "no"  # type: ignore[func-returns-value]
+    )  # fmt: skip
+    chosen = [selected for selected, _ in screens if selected]
+    assert list(dict.fromkeys(chosen))[:20] == ids  # each in turn, with nothing skipped
+    for selected, screen in screens:
+        assert selected is None or selected in screen.rows.values()
+        shown = [screen.rows[row] for row in sorted(screen.rows)]
+        first = ids.index(shown[0])
+        assert shown == ids[first : first + len(shown)]
+    clicked = screens[-3][1]  # the frame that was clicked on, after going up one
+    assert ids[0] not in clicked.rows.values()
+    assert opened == [clicked.rows[min(clicked.rows)]]
+    assert screens[-1][1].rows[min(screens[-1][1].rows)] == ids[0]  # Escape: the top again
 
 
 def test_coming_back_from_a_session_never_runs_two_collectors(
