@@ -25,17 +25,30 @@
 - When Claude Code fails to start an agent, spawn passes on its reason and removes the new worktree and
   branch if nothing has touched them, so that a retry works. A launch that may have succeeded is never
   undone.
-- `agentview log [--since 12h]` shows what spawn, send and close did, including refusals. The history is
-  a private file of limited size: names, repositories, branches, ids and times, never task text.
+- `agentview log [--since 12h]` shows what spawn, land, send and close did, including refusals. The
+  history is a private file of limited size: names, repositories, branches, ids and times, never task
+  text.
 - `agentview wait NAME [--timeout 30m]` returns when an agent stops working or needs you, with one line
   and an exit code.
-- `agentview close` removes an ignored `.venv` with the worktree, as it does `node_modules`, and says how
-  to go on when only agentmanager's own last command is in the way.
+- `agentview close` removes an ignored `.venv` or `.hypothesis` with the worktree, as it does
+  `node_modules`, and says how to go on when only agentmanager's own last command is in the way.
+
+### Landing finished work
+
+- `agentview land NAME --brief-file FILE --weight tiny|normal|risky` starts a new Claude Code agent,
+  `land-NAME`, that reviews another agent's finished work against the brief and takes it through a pull
+  request on GitHub. A risky change is merged only with your OK. It needs `gh`, signed in.
+- The row of the agent that built it shows where the pull request stands: `in review`, `checks running`,
+  `checks failed`, `changes requested`, `ready to merge` or `needs your OK`, which the header counts as
+  needing you.
+- This is the first part of agentview that causes network use, and only when it is used.
 
 ### agentmanager
 
-- It messages its agents through Claude Code's own tools, checks finished work before reporting it, and
-  holds dependent work until what it needs is merged.
+- It messages its agents through Claude Code's own tools, and holds dependent work until what it needs is
+  merged.
+- It writes down what you asked for as a brief before it starts agents, has finished work landed instead
+  of reviewing it itself, and then shows you each example of the brief working.
 - `agentview manager --continue` reopens the directory's last conversation, and `--remote-control [NAME]`
   connects it to Claude Code's Remote Control.
 
@@ -51,8 +64,8 @@
 ### For scripts
 
 - `--json --brief` leaves out the `activity` list, which is most of the snapshot.
-- Agents gain `provider`, `job_state`, `outcome`, `outcome_text`, `task`, `result` and `quiet_since`;
-  worktrees gain `unmerged` and `merged`.
+- Agents gain `provider`, `job_state`, `outcome`, `outcome_text`, `task`, `result`, `quiet_since` and
+  `pull_request`; worktrees gain `unmerged` and `merged`.
 - `pid` is `null` for an agent whose process has ended, and `status_since` is `null` for one that needs
   you when the time it began to wait is not known. `activity[].target` leaves out a leading `cd PATH &&`.
 

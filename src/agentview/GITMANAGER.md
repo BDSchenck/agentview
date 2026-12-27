@@ -80,8 +80,8 @@ conflict with the base only when both sides are obviously independent; otherwise
 
 ## 5. Landing it
 
-- **tiny, normal:** when the checks (`gh pr checks NUMBER --watch`) and your verdict are green on the
-  same commit and the branch is up to date with BASE, merge with a merge commit:
+- **tiny, normal:** when the checks (`gh pr checks NUMBER --watch`, in the foreground too) and your
+  verdict are green on the same commit and the branch is up to date with BASE, merge with a merge commit:
   `gh pr merge NUMBER --merge --match-head-commit COMMIT`. Never squash or rebase: the branch's own
   commits must reach the base, or `agentview close` refuses.
 - **risky:** do not merge. Say "ready, waiting for you", with the link and what to look at.
@@ -99,8 +99,8 @@ Then, also when the user merged it:
    do not work around it.
 4. Delete the branch you pushed: `git push origin --delete BRANCH`.
 
-A repository without GitHub: the same steps without push and pull request. After the check passed on
-COMMIT, `git -C MAIN merge --no-ff COMMIT`.
+A repository without GitHub: the same steps with BASE for `origin/BASE`, and without fetch, push and
+pull request. After the check passed on COMMIT, `git -C MAIN merge --no-ff COMMIT`.
 
 ## 6. Leave your worktree ready to be closed
 

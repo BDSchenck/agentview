@@ -10,6 +10,10 @@
 - **Worktree numbers show `?`**: Git could not measure that worktree within its 2-second
   timeout, or `git` is not on `PATH` (a notice line says so).
 
+- **An agent that is being landed shows no pull request**: there must be an open one from its branch, and
+  `gh` must be on `PATH` and signed in (`gh auth status`). Run `gh pr list` in the main checkout to see
+  why it cannot answer. After a push, GitHub can need a minute to say whether it would merge.
+
 ## agentmanager
 
 - **`agentview manager` refuses to start Claude on Windows**: an npm-installed `claude.cmd` is
@@ -42,6 +46,13 @@ them, so the same command can be run again. Otherwise it keeps them and says how
 - **A Codex agent cannot write somewhere**: start it with `--no-sandbox` if the task needs more than
   [its sandbox](GUIDE.md#codex-agents) allows.
 
+## Landing
+
+- **land refuses**: it says why and what to do. "There is an agent `land-<name>` already" also means one
+  that has finished: close it to start again.
+- **close refuses `land-<name>`**: it stopped with its worktree on another commit, or left files there.
+  Open it and ask it to do section 6 of its instructions.
+
 ## Closing an agent
 
 - **close refuses**: it says why, normally before stopping anything (if the worktree changed
@@ -50,5 +61,5 @@ them, so the same command can be run again. Otherwise it keeps them and says how
   stray files, or merge the work first.
 - **send or close says a Codex agent is still running or open**: wait for it (`agentview wait <name>
   --repo .`), or quit the `codex` that has its session open.
-- **"another agentview spawn, send or close is running"**: they run one at a time, and each waits up
+- **"another agentview spawn, land, send or close is running"**: they run one at a time, and each waits up
   to two minutes for its turn. If none is running, delete the lock file the message names.

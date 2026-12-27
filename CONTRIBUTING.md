@@ -17,10 +17,12 @@ python -m venv .venv
 - Keep the readers defensive. Claude Code's local formats are undocumented, so tolerate
   missing fields, unknown record types and malformed lines.
 - Keep code typed, and keep modules small and documented.
-- `agentview spawn` and `close` are tested against real temporary Git repositories and a fake
+- `agentview spawn`, `land` and `close` are tested against real temporary Git repositories and a fake
   `claude` (`tests/fakeclaude.py`) shaped like Claude Code's real output. If Claude Code's
   background-agent output changes, update the fake from a real run in a throwaway, trusted
   repository, never from a real transcript or `claude agents` listing.
+- `tests/fakegh.py` stands in for GitHub; no test may ask the real one. `tests/test_land.py` runs the Git
+  commands of `GITMANAGER.md` as written there, so change both together.
 - The control path must stay unforced: no process signals, `--force`, `-D`, `reset`, `clean`
   or Claude Code discard flags (`tests/test_close.py` checks this). The one exception is a Codex launch
   that did not start properly, which the call that started it ends with SIGTERM.
