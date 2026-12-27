@@ -64,4 +64,5 @@ them, so the same command can be run again. Otherwise it keeps them and says how
 - **send or close says a Codex agent is still running or open**: wait for it (`agentview wait <name>
   --repo .`), or quit the `codex` that has its session open.
 - **"another agentview spawn, land, send or close is running"**: they run one at a time, and each waits up
-  to two minutes for its turn. If none is running, delete the lock file the message names.
+  to two minutes for its turn. Retry when the other one has ended. One that was killed holds nobody up,
+  so there is no lock file to delete, except on Windows, where the message names it.

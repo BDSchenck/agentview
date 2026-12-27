@@ -83,6 +83,7 @@
   WSL.
 - A damaged agent record is reported as such, not as another running command, when its path or the
   agent's name contains "lock".
+- A spawn, land, send or close that is killed no longer holds up the next ones, except on Windows.
 
 ## 0.1.0 (2026-11-29)
 

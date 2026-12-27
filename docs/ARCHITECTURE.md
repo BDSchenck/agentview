@@ -380,7 +380,10 @@ before spawn has reported it is ended), and never uses `--force`, `-D`, `reset`,
 Code's discard flags. A `git` or `claude` command agentview started itself that exceeds its timeout is
 ended by Python, and the step is reported as unconfirmed. The lifecycle lock lets one spawn, land, send
 or close run at a time per Claude home; another one, such as an agent's parallel tool call, waits up to
-two minutes for its turn.
+two minutes for its turn. It is an operating-system lock (`flock`) on `lifecycle.lock` beside the
+records, so it ends with the process that holds it, and the agents that process starts do not inherit
+it. The file stays and means nothing by itself. On Windows the file is the lock: a command that is
+killed leaves it behind.
 
 ### Spawn
 
