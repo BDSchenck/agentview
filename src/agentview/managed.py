@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -174,7 +175,7 @@ class ManagedStore:
         """Atomically: a crash leaves the old file or the new one, never half of one. Only the
         user can read it."""
         try:
-            self.directory.mkdir(parents=True, exist_ok=True)
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             handle, temporary = tempfile.mkstemp(prefix=".record-", dir=self.directory)
             try:
                 with os.fdopen(handle, "wb") as fh:
@@ -200,32 +201,33 @@ class ManagedStore:
     @contextmanager
     def lock(self) -> Iterator[None]:
         """One lifecycle command at a time per Claude home. Commands started together (an
-        agent's parallel tool calls) queue: each waits up to ``lock_wait`` seconds for its turn."""
+        agent's parallel tool calls) queue: each waits up to ``lock_wait`` seconds for its turn.
+        The lock ends with the process that holds it, except on Windows. The file stays."""
         path = self.directory / "lifecycle.lock"
         deadline = time.monotonic() + self.lock_wait
-        while True:
-            try:
-                self.directory.mkdir(parents=True, exist_ok=True)
-                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                break
-            except FileExistsError:
-                if time.monotonic() >= deadline:
-                    raise LockError(
-                        f"another agentview spawn, land, send or close is running (lock: {path}). If none "
-                        "is, delete that file and retry."
-                    ) from None
-                time.sleep(LOCK_POLL)
-            except OSError as exc:
-                raise LockError(f"could not create the lifecycle lock {path}") from exc
         try:
-            os.write(handle, f"{os.getpid()}\n".encode("ascii"))
-            os.close(handle)
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            while (handle := _take(path)) is None:
+                if time.monotonic() >= deadline:
+                    left_over = f" (lock: {path}). If none is, delete that file and retry."
+                    raise LockError(
+                        "another agentview spawn, land, send or close is running"
+                        + (left_over if sys.platform == "win32" else ". Retry when it has ended.")
+                    )
+                time.sleep(LOCK_POLL)
+        except OSError as exc:
+            raise LockError(f"could not take the lifecycle lock {path}") from exc
+        try:
+            if sys.platform == "win32":
+                os.write(handle, f"{os.getpid()}\n".encode("ascii"))
             yield
         finally:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            os.close(handle)  # releases it
+            if sys.platform == "win32":
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def read(self, path: Path) -> ManagedAgent:
         try:
@@ -259,6 +261,35 @@ class ManagedStore:
         if path.name != self.path_for(record.common_dir, record.name).name:
             raise RecordError(f"the agent record {path} does not match its file name")
         return record
+
+
+def _take(path: Path) -> int | None:
+    """The open file that holds the lifecycle lock, or ``None`` while another command has it. The
+    programs a command starts do not inherit it: Python closes it in them."""
+    if sys.platform == "win32":  # the file itself is the lock
+        try:
+            return os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return None
+    import fcntl
+
+    while True:
+        handle = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        taken = False
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # An older agentview deletes the file when it ends. If that was after it was opened
+            # here, the next command locks a new file, and both would run: start again.
+            taken = os.path.samefile(handle, path)
+        except BlockingIOError:
+            return None
+        except FileNotFoundError:
+            pass  # deleted, and not made again yet
+        finally:
+            if not taken:
+                os.close(handle)
+        if taken:
+            return handle
 
 
 def _plain(part: ManagedAgent | CodexProcess | Landing, fields: Sequence[str]) -> dict[str, Any]:

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 from agentview.managed import (
     Landing,
+    LockError,
     ManagedAgent,
     ManagedStore,
     RecordError,
@@ -136,6 +138,42 @@ def test_lock_refuses_a_second_holder_after_its_wait_and_is_released(tmp_path: P
                 pass
     with store.lock():
         pass
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["deleted", "replaced"])
+def test_a_lock_on_a_file_that_is_gone_does_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool
+) -> None:
+    """An older agentview deletes the file as it ends, here just before the new one locks it."""
+    fcntl = pytest.importorskip("fcntl")
+    store = ManagedStore(tmp_path / "managed", lock_wait=0)
+    path = store.directory / "lifecycle.lock"
+    flock = fcntl.flock
+
+    def late(handle: int, operation: int) -> None:
+        monkeypatch.undo()
+        path.unlink()
+        if replaced:
+            path.touch(mode=0o600)
+        flock(handle, operation)
+
+    monkeypatch.setattr(fcntl, "flock", late)
+    with store.lock():
+        with pytest.raises(LockError):
+            with store.lock():
+                pytest.fail("two holders")
+
+
+def test_a_system_without_flock_uses_the_file_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ManagedStore(tmp_path / "managed", lock_wait=0)
+    monkeypatch.setattr(sys, "platform", "win32")
+    with store.lock():
+        with pytest.raises(LockError, match="delete that file"):
+            with store.lock():
+                pytest.fail("two holders")
+    assert not (store.directory / "lifecycle.lock").exists()
 
 
 def test_reading_creates_nothing(tmp_path: Path) -> None:
