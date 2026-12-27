@@ -19,7 +19,7 @@ agents in worktrees of their own, has their work reviewed and merged, and closes
 No Claude Code needed: the demo builds its own temporary repositories and removes them on exit.
 
 ```bash
-pipx install "git+https://github.com/BDSchenck/agentview.git@v0.1.0"
+pipx install "git+https://github.com/BDSchenck/agentview.git@main"
 agentview --demo --with-manager
 ```
 
@@ -46,12 +46,12 @@ closes them once their work is merged.
 
 ## Install
 
-agentview needs Python 3.10+ and Git.
+agentview needs Python 3.10+ and Git. These commands install the development version.
 
 ```bash
-pipx install "git+https://github.com/BDSchenck/agentview.git@v0.1.0"
+pipx install "git+https://github.com/BDSchenck/agentview.git@main"
 # or
-python -m pip install "git+https://github.com/BDSchenck/agentview.git@v0.1.0"
+python -m pip install "git+https://github.com/BDSchenck/agentview.git@main"
 ```
 
 | | Windows | macOS | Linux |

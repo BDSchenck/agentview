@@ -83,6 +83,8 @@
   WSL.
 - A damaged agent record is reported as such, not as another running command, when its path or the
   agent's name contains "lock".
+- A lifecycle lock that a crash or power cut left behind no longer blocks the next command.
+- `agentview manager --continue` finds the newest conversation however long it is.
 
 ## 0.1.0 (2026-11-29)
 

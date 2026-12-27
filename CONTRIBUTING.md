@@ -32,11 +32,13 @@ python -m venv .venv
 
 ## Releasing
 
-1. Update the version in `pyproject.toml` and move `CHANGELOG.md`'s Unreleased notes under it,
-   with the release date.
+1. On a branch, update the version in `pyproject.toml`, move `CHANGELOG.md`'s Unreleased notes under
+   it, with the release date, and make `README.md` install `@vX.Y.Z` and no longer call that the
+   development version.
 2. If the renderer or the demo changed, run `python scripts/record_demo.py` and commit the SVGs.
-3. Push to `main` and wait for all six CI jobs to pass on that exact commit.
-4. Tag that commit `vX.Y.Z` and push the tag.
+3. Open a pull request, as for any other change: `main` is protected, and takes it once its checks
+   are green.
+4. When CI has also passed on the merge commit on `main`, tag that commit `vX.Y.Z` and push the tag.
 5. Install the tag from a clean environment
    (`pipx install git+https://github.com/BDSchenck/agentview.git@vX.Y.Z`) and run `agentview --demo`
    and `agentview --demo --with-manager`.
