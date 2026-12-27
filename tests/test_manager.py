@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
+import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
 from agentview import manager
+from agentview.sources.transcripts import MAX_LINE_BYTES
+from conftest import transcript_path, write_jsonl
 
 
 def test_view_command_forwards_options() -> None:
@@ -98,7 +103,7 @@ def test_launch_runs_claude_with_brief(
         def __init__(self, command, env=None):
             seen.append(command)
             assert env is not None and manager.ASK_PERMISSIONS_ENV not in env
-            brief = Path(command[-2])
+            brief = Path(command[5])
             assert brief.read_text(encoding="utf-8").startswith("# agentmanager")
 
         def wait(self):
@@ -116,6 +121,7 @@ def test_launch_runs_claude_with_brief(
         "--dangerously-skip-permissions",
         "--append-system-prompt-file",
     ]
+    assert seen[0][6:] == ["--settings", manager.hook_settings(sys.executable), "/color red"]
     assert "agentview --watch" in capsys.readouterr().out
 
 
@@ -188,6 +194,9 @@ def test_brief_documents_the_managed_workflow() -> None:
     assert "--model NAME" in brief and "--effort LEVEL" in brief
     for taught in ("--agent codex", "--no-sandbox", "agentview wait NAME", "agentview send NAME"):
         assert taught in brief
+    for taught in ("agentview wait NAME --repo PATH --timeout 2h", "codex login", "/clear"):
+        assert taught in brief
+    assert "`~/.agentview/now.md`" in brief and "~/.agentview/briefs/DATE-NAME.md" in brief
     assert "agentview land NAME --repo PATH --brief-file FILE --weight WEIGHT --json" in brief
     assert len(brief.splitlines()) < 240  # it is part of every request agentmanager makes
     assert "Do not invent one" not in brief  # it used to say that there is no messaging
@@ -237,14 +246,24 @@ def test_the_permission_choice_travels_from_the_manager_to_the_worker(
     monkeypatch.setattr(command_line, "spawn", spawn)
     command_line.main("spawn", ["api", "--repo", ".", "--base", "main", "--task", "x"])
     assert ("--dangerously-skip-permissions" in commands[0]) is not ask
+    # agentmanager's hooks are its own: neither the environment nor the command passes them on.
+    assert "--settings" not in commands[0]
+    assert given == {"PATH": "x", **({manager.ASK_PERMISSIONS_ENV: "1"} if ask else {})}
 
 
 def _conversation(
-    home: Path, cwd: Path, session: str, age: int, *names: str, answered: bool = True
+    home: Path,
+    cwd: Path,
+    session: str,
+    age: int,
+    *names: str,
+    answered: bool = True,
+    colors: tuple[str, ...] = ("red",),
 ) -> None:
     folder = home / "projects" / manager.project_slug(str(cwd))
     folder.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, str]] = [{"type": "agent-name", "agentName": n} for n in names]
+    records += [{"type": "agent-color", "agentColor": color} for color in colors]
     if answered:
         records.append({"type": "assistant"})
     path = folder / f"{session}.jsonl"
@@ -262,6 +281,45 @@ def test_last_conversation_is_the_newest_answered_agentmanager(tmp_path: Path) -
     _conversation(home, cwd, "blank", 10, "agentmanager", answered=False)
     _conversation(home, tmp_path / "elsewhere", "other", 0, "agentmanager")
     assert manager.last_conversation(home, cwd) == "wanted"
+
+
+def test_last_conversation_finds_a_name_more_than_four_mib_back(tmp_path: Path) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    _conversation(home, cwd, "older", 50, "agentmanager")
+    path = transcript_path(home, str(cwd), "newest")
+    name = {"type": "agent-name", "agentName": "agentmanager"}
+    filler = [{"type": "user", "message": "x" * (512 * 1024)}] * 8
+    write_jsonl(path, [name, *filler, {"type": "assistant"}])
+    os.utime(path, (1_800_000_000, 1_800_000_000))
+    assert manager.last_conversation(home, cwd) == "newest"
+
+    write_jsonl(path, [{"type": "agent-name", "agentName": "worker"}], mode="a")
+    os.utime(path, (1_800_000_000, 1_800_000_000))
+    assert manager.last_conversation(home, cwd) == "older"
+
+
+def test_last_conversation_skips_bad_names_and_finds_an_earlier_answer(tmp_path: Path) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    path = transcript_path(home, str(cwd), "wanted")
+    name = {"type": "agent-name", "agentName": "agentmanager", "pad": "x" * 600_000}
+    rename = {"type": "agent-name", "agentName": "worker"}
+    huge = {**rename, "pad": "x" * MAX_LINE_BYTES}
+    write_jsonl(path, [{"type": "assistant"}, rename, name, huge])
+    with path.open("ab") as fh:
+        fh.write(b'{"type":"agent-name",\xff}\n')
+        fh.write(json.dumps(rename).encode())  # no newline yet
+    assert manager.last_conversation(home, cwd) == "wanted"
+
+
+def test_a_recent_name_and_answer_need_only_the_tail() -> None:
+    class Transcript(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            assert self.tell() > 0  # the start is never read
+            return super().read(size)
+
+    tail = b'{"type":"agent-name","agentName":"agentmanager"}\n{"type":"assistant"}\n'
+    with Transcript(b'{"type":"user"}\n' * 100_000 + tail) as fh:
+        assert manager._answered_manager(fh)
 
 
 def test_claude_command_resumes_and_connects() -> None:
@@ -297,6 +355,140 @@ def test_continue_never_opens_a_conversation_twice(
     env = {"CLAUDE_CONFIG_DIR": str(home)}
     assert manager.launch(**args, env=env, cwd=cwd, continue_last=True) == 0
     assert ("--resume" in seen[0]) is not already_open
+
+
+def _launched(
+    monkeypatch: pytest.MonkeyPatch, cwd: Path, home: Path, claude: str = "claude", **options: bool
+) -> list[str]:
+    """The command that ``agentview manager`` starts Claude Code with."""
+    seen: list[list[str]] = []
+
+    def popen(command, env):  # type: ignore[no-untyped-def]
+        seen.append(command)
+        return _Exits(0)
+
+    monkeypatch.setattr(manager.shutil, "which", lambda name: claude)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    env = {"CLAUDE_CONFIG_DIR": str(home)}
+    manager.launch(
+        roots=[], interval=1.0, include_all=False, no_split=True, env=env, cwd=cwd, **options
+    )
+    return seen[0]
+
+
+@pytest.mark.parametrize(
+    ("written", "goes_on"),
+    [(None, False), (b"", False), (b" \n\n", False), (b"- land api\n", True), (b"\xff", True)],
+)
+def test_continue_goes_on_with_open_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, written, goes_on: bool
+) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    _conversation(home, cwd, "wanted", 0, "agentmanager")
+    if written is not None:
+        notes_path.write_bytes(written)
+    command = _launched(monkeypatch, cwd, home, continue_last=True)
+    assert command[command.index("--resume") + 1] == "wanted"
+    assert command[-1] == (manager.CARRY_ON if goes_on else "/color red")
+    assert _launched(monkeypatch, cwd, home)[-1] == "/color red"  # nobody asked it to go on
+
+
+@pytest.mark.parametrize(
+    ("colors", "red"),
+    [
+        (None, False),
+        ((), False),
+        (("red",), True),
+        (("red", "blue"), False),
+        (("blue", "red"), True),
+    ],
+)
+def test_going_on_in_a_conversation_that_is_not_red_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, capsys, colors, red: bool
+) -> None:
+    """Claude Code takes one prompt, and keeps the last colour of a conversation that it resumes: a
+    new one (``None``) and one that ``/clear`` began have none."""
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    notes_path.write_text("- land api\n", encoding="utf-8")
+    if colors is not None:
+        _conversation(home, cwd, "wanted", 0, "agentmanager", colors=colors)
+    command = _launched(monkeypatch, cwd, home, continue_last=True)
+    assert ("--resume" in command) is (colors is not None)
+    assert command[-1] == manager.CARRY_ON
+    assert ("/color red" in capsys.readouterr().out) is not red
+
+
+def test_a_colour_far_back_is_found(tmp_path: Path) -> None:
+    path = transcript_path(tmp_path, "/work", "long")
+    filler = [{"type": "user", "message": "x" * (512 * 1024)}] * 8
+    write_jsonl(path, [{"type": "agent-color", "agentColor": "red"}, *filler])
+    assert manager.is_red(path)
+    assert not manager.is_red(path.with_name("missing.jsonl"))
+
+
+def _running(home: Path, cwd: Path, session: str, name: str, pid: int | None = None) -> None:
+    pid = os.getpid() if pid is None else pid
+    (home / "sessions").mkdir(parents=True, exist_ok=True)
+    entry = {"pid": pid, "sessionId": session, "name": name, "cwd": str(cwd)}
+    (home / "sessions" / f"{pid}.json").write_text(json.dumps(entry), encoding="utf-8")
+
+
+@pytest.mark.parametrize(("folder", "recorded"), [("work", True), ("else", True), ("work", False)])
+def test_an_agentmanager_open_here_after_a_clear_keeps_its_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, capsys, folder, recorded
+) -> None:
+    """``/clear`` gives it a new session id, whose conversation has no answer yet. It may work in
+    another folder, or have no transcript yet."""
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    notes_path.write_text("- land api\n", encoding="utf-8")
+    _conversation(home, cwd, "before", 10, "agentmanager")
+    if recorded:
+        _conversation(home, cwd, "cleared", 0, "agentmanager", answered=False, colors=())
+    _running(home, tmp_path / folder, "cleared", "agentmanager")
+    command = _launched(monkeypatch, cwd, home, continue_last=True)
+    assert "--resume" not in command and command[-1] == "/color red"
+    out = capsys.readouterr().out
+    assert "already open in this directory" in out and "open work is left to" in out
+
+
+@pytest.mark.parametrize("held_here", [False, True])
+def test_an_agentmanager_open_in_another_directory_keeps_its_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path, capsys, held_here: bool
+) -> None:
+    home, harbor, lighthouse = (tmp_path / name for name in ("home", "harbor", "lighthouse"))
+    notes_path.write_text("- land api\n", encoding="utf-8")
+    _running(home, harbor, "theirs", "agentmanager")
+    if held_here:
+        _conversation(home, lighthouse, "ours", 0, "agentmanager")
+    command = _launched(monkeypatch, lighthouse, home, continue_last=True)
+    assert ("--resume" in command) is held_here and command[-1] == "/color red"
+    assert f"left to the agentmanager that is open in {harbor}" in capsys.readouterr().out
+    notes_path.unlink()
+    _launched(monkeypatch, lighthouse, home, continue_last=True)
+    assert "left to" not in capsys.readouterr().out
+
+
+def test_other_sessions_and_a_crashed_agentmanager_do_not_keep_it_from_going_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, notes_path: Path
+) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    notes_path.write_text("- land api\n", encoding="utf-8")
+    _conversation(home, cwd, "wanted", 0, "agentmanager")
+    _running(home, cwd, "worker", "api")
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    _running(home, cwd, "wanted", "agentmanager", pid=ended.pid)
+    command = _launched(monkeypatch, cwd, home, continue_last=True)
+    assert "--resume" in command and command[-1] == manager.CARRY_ON
+
+
+def test_a_batch_file_starts_without_the_hooks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setattr(manager.resources, "as_file", lambda brief: nullcontext(Path("C:/x.md")))
+    command = _launched(monkeypatch, tmp_path, tmp_path, claude="C:/npm/claude.cmd")
+    assert "--settings" not in command and not manager.batch_file_unsafe(command)
+    assert "without its hooks" in capsys.readouterr().out
 
 
 def test_batch_files_never_get_interpretable_arguments() -> None:

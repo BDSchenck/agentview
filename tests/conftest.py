@@ -299,6 +299,16 @@ def history_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
+@pytest.fixture(autouse=True)
+def notes_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Tests must never read the user's own notes, or change their mode."""
+    from agentview import notes
+
+    path = tmp_path / "now.md"
+    monkeypatch.setattr(notes, "notes_file", lambda: path)
+    return path
+
+
 @pytest.fixture
 def rig(git_env: None) -> Iterator[Rig]:
     from rig import Rig
