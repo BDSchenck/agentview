@@ -536,8 +536,9 @@ def test_what_the_builder_took_out_does_not_come_back(order: Order, how: str) ->
     first = order.look()
     order.push()
     if how == "amended":
-        (rig.worker / "health.py").write_text("OK = 200\nREADY = True\n")
-        git(rig.worker, "commit", "-q", "-a", "--amend", "-m", "Health, without debugging")
+        (rig.worker / "health.py").write_bytes(b"OK = 200\nREADY = True\n")
+        git(rig.worker, "add", "health.py")  # not -a: on Windows other files can look changed
+        git(rig.worker, "commit", "-q", "--amend", "-m", "Health, without debugging")
     else:
         git(rig.worker, "reset", "-q", "--hard", "HEAD~1")
     order.someone_pushes()

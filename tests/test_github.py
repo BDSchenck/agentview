@@ -237,7 +237,7 @@ def test_a_question_that_hangs_is_waited_for_shortly_or_not_at_all(
     assert time.monotonic() - started < 2
     monkeypatch.setattr(github, "ONE_SHOT_WAIT", 0.3)
     assert "has not answered yet" in reader.read(NOW, wait=True).problems["api"]
-    assert 0.3 <= time.monotonic() - started < 5
+    assert 0.25 <= time.monotonic() - started < 5  # Windows' clock moves in steps of 16 ms
     assert len(asked) == 1
     answer.set()
     reader._repositories[API.repo].asking.join(20)  # type: ignore[union-attr]
