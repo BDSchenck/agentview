@@ -4,6 +4,8 @@
 
 - A missing `git` is reported as such when `PATH` holds a folder that cannot be read, as is common
   in WSL.
+- `agentview close` treats an ignored `.venv` folder as regenerable, like `node_modules`, and
+  removes it with the worktree.
 
 ## 0.1.0 (2026-11-29)
 

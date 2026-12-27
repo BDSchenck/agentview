@@ -241,7 +241,7 @@ anything it reads the registry and transcripts afresh and requires that:
   a symlink; it has no staged, unstaged or untracked changes, no files marked assume-unchanged
   or skip-worktree (whose edits `git status` hides), no checked-out submodules, and no ignored
   files other than regenerable caches (`__pycache__`, `.pytest_cache`, `.mypy_cache`,
-  `.ruff_cache`, `.tox`, `.nox` and `node_modules` folders, `*.pyc`), which `git worktree remove` deletes;
+  `.ruff_cache`, `.tox`, `.nox`, `.venv` and `node_modules` folders, `*.pyc`), which `git worktree remove` deletes;
 - its tip is an ancestor of the base (`git merge-base --is-ancestor`, with replacement refs
   ignored so only real history counts).
 

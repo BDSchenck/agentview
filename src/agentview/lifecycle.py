@@ -311,7 +311,16 @@ def _occupied(record: ManagedAgent, claude: ClaudeClient, home: Path) -> bool:
 # Regenerable caches that tests and builds leave behind. ``git worktree remove`` deletes ignored
 # files; these may go with it, anything else ignored makes close refuse.
 DISPOSABLE = frozenset(
-    {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", "node_modules"}
+    {
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        ".venv",
+        "node_modules",
+    }
 )
 
 

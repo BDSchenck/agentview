@@ -506,11 +506,11 @@ def test_close_refuses_whatever_is_not_known_to_be_idle(
     assert "stop" not in rig.fake.subcommands()
 
 
-@pytest.mark.parametrize("name", [".tox", "node_modules", "sub/__pycache__"])
+@pytest.mark.parametrize("name", [".tox", ".venv", "node_modules", "sub/__pycache__"])
 def test_close_keeps_an_ignored_file_named_like_a_cache(rig: Rig, name: str) -> None:
     rig.spawn()
     rig.finish_work()
-    (rig.repo / ".gitignore").write_text(".tox\nnode_modules\n__pycache__\n")
+    (rig.repo / ".gitignore").write_text(".tox\n.venv\nnode_modules\n__pycache__\n")
     git(rig.repo, "add", ".gitignore")
     git(rig.repo, "commit", "-q", "-m", "ignore caches")
     git(rig.worker, "merge", "-q", "--ff-only", "main")
@@ -617,6 +617,19 @@ def test_caches_left_by_tests_do_not_block_close(rig: Rig) -> None:
     cache = rig.worker / "src" / "__pycache__"
     cache.mkdir(parents=True)
     (cache / "api.cpython-313.pyc").write_bytes(b"\0")
+    assert rig.close().error is None and not rig.worker.exists()
+
+
+def test_a_virtual_environment_does_not_block_close(rig: Rig) -> None:
+    rig.spawn()
+    rig.finish_work()
+    (rig.repo / ".gitignore").write_text(".venv/\n")
+    git(rig.repo, "add", ".gitignore")
+    git(rig.repo, "commit", "-q", "-m", "ignore the environment")
+    git(rig.worker, "merge", "-q", "--ff-only", "main")
+    (rig.worker / ".venv" / "bin").mkdir(parents=True)
+    (rig.worker / ".venv" / "pyvenv.cfg").write_text("version = 3.12\n")
+    (rig.worker / ".venv" / "bin" / "tool").write_text("installed\n")
     assert rig.close().error is None and not rig.worker.exists()
 
 
