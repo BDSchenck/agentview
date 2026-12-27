@@ -310,14 +310,15 @@ class Order:
             "OWNER/REPO": "example/harbor", "NUMBER": "12",
         }  # fmt: skip
 
-    def run(self, command: str) -> str:
+    def run(self, command: str, where: Path | None = None) -> str:
+        """In its own worktree, unless it asks the builder to run it."""
         assert f"`{command}`" in INSTRUCTIONS or f"    {command}\n" in INSTRUCTIONS, command
         names = r"\b(BRANCH|BASE|MAIN|NAME|COMMIT|HASH|TESTS|FILE|NUMBER|OWNER/REPO)\b"
         tool, *words = [
             re.sub(names, lambda m: self.values[m[1]], word) for word in shlex.split(command)
         ]
         if tool == "git":
-            return git(self.own, *words)
+            return git(where or self.own, *words)
         if tool == "gh":
             assert words[:3] == ["pr", "merge", "12"]
             return self.when_allowed(words[words.index("--match-head-commit") + 1])
@@ -375,7 +376,9 @@ class Order:
         self.run("git checkout --detach BRANCH")
         if self.run("git rev-parse HEAD") != handed:
             raise Stop("the builder has gone on")
-        self.run("git merge origin/BASE" if origin else "git merge BASE")
+        if not self.works("git merge origin/BASE" if origin else "git merge BASE"):
+            self.run("git merge --abort")
+            raise Back("a conflict with the base")
         if self.works("git fetch origin BRANCH"):
             known = self.run("git log -g --format=%H BRANCH").split()
             known += self.run("git log -g --format=%H HEAD").split()
@@ -918,3 +921,37 @@ def test_a_wrong_test_is_corrected_by_its_writer(cli_rig: Rig) -> None:
     order.leave()
     closed(order)
     assert rig.close("api-tests").error is None
+
+
+@pytest.mark.parametrize("origin", [True, False])
+def test_the_builder_resolves_a_conflict_with_the_base(cli_rig: Rig, origin: bool) -> None:
+    rig = cli_rig
+    github = on_github(rig) if origin else None
+    assert rig.spawn("api-tests").error is None
+    brief = write_tests(rig)
+    assert rig.spawn().error is None
+    take_tests(rig)
+    commit_file(rig.worker, "README.md", "hello, healthy\n", "Describe health")
+    order = hand_over(rig, github, brief=brief)
+    if origin:  # the main checkout does not have it yet
+        order.someone_pushes("README.md")
+    else:
+        commit_file(rig.repo, "README.md", "README.md\n", "Someone else's README.md")
+    with pytest.raises(Back, match="conflict"):
+        order.look()
+
+    with pytest.raises(subprocess.CalledProcessError):
+        order.run("git merge origin/BASE" if origin else "git merge BASE", rig.worker)
+    commit_file(rig.worker, "README.md", "README.md, healthy\n", "Merge the base")
+    order.look()
+    if origin:
+        order.push()
+        assert order.merge() and order.finish() == ("", "0")
+    else:
+        assert order.land_here() == ("", "0")
+    git(rig.repo, "merge-base", "--is-ancestor", order.values["TESTS"], "main")
+    order.leave()
+    closed(order)
+    assert rig.close("api-tests").error is None
+    assert rig.branches() == ["main"] and rig.fake.jobs == {}
+    assert (rig.repo / "README.md").read_text() == "README.md, healthy\n"

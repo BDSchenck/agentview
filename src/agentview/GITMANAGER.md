@@ -89,7 +89,9 @@ takes you for finished. It exits with 0 if the builder has stopped, 1 if it fail
 begun yet (wait again), or it objects. Otherwise begin again at section 1. After two rounds, if the builder
 cannot be reached, or if a test in TESTS is itself wrong, which it may not edit, stop and give the user what
 remains, with your recommendation. The builder fixes; you do not. You may resolve a conflict with the base
-only when both sides are obviously independent; otherwise it goes back too.
+only when both sides are obviously independent. Otherwise ask the builder to run the same merge in its own
+worktree, `git merge origin/BASE` or, without an `origin`, `git merge BASE`, to resolve it, run the checks
+and commit. Never ask for a rebase.
 
 ## 5. Landing it
 

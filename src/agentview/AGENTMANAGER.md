@@ -75,13 +75,13 @@ their changes apart, so every task you give must stay inside the agent's own wor
 each agent:
 
 - the brief itself, not your retelling, and which part of it is its own;
-- the files or area it owns;
-- constraints and any dependency on another agent's work;
+- the files or area it owns, constraints, and any dependency on another agent's work;
 - a command that verifies the result;
-- whether to commit: yes, unless the user wants otherwise. Only committed work can be landed.
+- whether to commit: yes, unless the user wants otherwise. Only committed work can be landed;
+- for a builder: "Never rebase. Merge only the base, and only if land-NAME asks because of a conflict."
 
 Never ask an agent to touch another worktree, push, publish, delete anything outside its own worktree,
-close another agent, or merge anything but the tests written for it (see below). Only the agents that
+close another agent, or merge anything else, but for independent tests (see below). Only the agents that
 `agentview land` starts do some of that, by instructions of their own. If the user wants agents to ask
 before acting, add `--ask-permissions` to spawn; they then show `needs you` until the user opens them
 and approves. After `agentview manager --ask-permissions`, every spawn asks automatically.
@@ -125,9 +125,9 @@ review, merge and close. Use it only when the user asks for Codex or has said it
 1. First spawn an agent of the other kind than the builder, as NAME-tests. From the brief alone it writes
    tests, in new files only, and commits them, though they fail.
 2. When it is done, add `Test commit: HASH` to the brief (`git -C PATH rev-parse agentview/NAME-tests`).
-3. Spawn the builder, NAME, with this in its task: "First of all, run
-   `git merge --no-edit agentview/NAME-tests`. Do no other merge, and never edit those tests. If one of them
-   seems wrong, say so and stop."
+3. Spawn the builder, NAME, with this too in its task: "First of all, run
+   `git merge --no-edit agentview/NAME-tests`, the only other merge you may do. Never edit those tests.
+   If one of them seems wrong, say so and stop."
 4. If the brief shows that a test is wrong, have the writer correct and commit it, repeat step 2, and have
    the builder run that merge again. A landing under way must then begin again, with the new brief.
 5. Never land NAME-tests: its commits land with NAME. Once NAME is closed, close it too.
