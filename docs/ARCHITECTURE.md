@@ -41,6 +41,7 @@ flowchart LR
 | `claude.py` | The adapter for `claude --bg`, `claude agents --json --all`, `claude stop` and `claude rm`. |
 | `git_control.py` | Fresh, uncached Git checks and the only Git changes: `worktree add -b`, `worktree remove`, `branch -d`. |
 | `managed.py` | One small record per spawned agent, and the lifecycle lock. |
+| `history.py` | The history of spawn and close, and `agentview log`. |
 | `demo/` | The synthetic world and its 26-second timeline. |
 | `colors.py` | Eight agent colours and six repository colours. That's the whole colour system. |
 
@@ -161,7 +162,12 @@ Git compares working-tree files. agentview treats your repository configuration 
 Trunk is `origin/HEAD` if set, else `main`, else `master`, else the main worktree's branch.
 Per worktree: `status --porcelain=v2 --branch -z` (change counts plus HEAD, branch and detached
 state, so every measurement carries a fresh identity even while the worktree list is cached),
-`log -1 --format=%ct`, `rev-list --left-right --count trunk...HEAD` and `diff --shortstat HEAD`.
+`log -1 --format=%ct`, `rev-list --left-right --count <compared>...HEAD` and `diff --shortstat HEAD`.
+
+The main checkout is compared with trunk. A linked worktree is compared with the main checkout's
+branch, which it starts from and is merged into: against `origin/HEAD`, a brand-new one would seem to
+be ahead by every commit that is not pushed yet. If the main checkout has no branch to compare with
+(bare, detached or unborn), trunk is used.
 
 Linked worktrees are also measured against everywhere their work may have been merged: trunk, its
 local branch (local `main` is often ahead of `origin/main`) and the main checkout's branch.
@@ -226,7 +232,13 @@ Today     local_date, agents, tool_calls, tokens_in, tokens_out
 `outcome_text` says it in words. `result` is set only when the agent is not working. An ended agent
 that is still listed has `status` and `liveness` `dead`; read `outcome` to see how it ended. All of
 these, and a worktree's `unmerged` and `merged`, are `null` when they do not apply or are not known. `color` is one of the eight
-Claude Code colour names. `activity` holds at most the newest 100 calls.
+Claude Code colour names. `activity` holds at most the newest 100 calls; with `--brief` the key is
+absent and everything else is the same.
+
+`repos[].trunk` names what the main checkout's `ahead` and `behind` count against. A linked
+worktree's count against the main checkout's branch: the `branch` of the entry with `is_main`, or
+`trunk` if that is bare or detached. `unmerged` is not the same as `ahead`: it leaves out commits
+that any of trunk, its local branch and the main checkout's branch has.
 
 ## The demo
 
@@ -285,8 +297,12 @@ starting with the job id. The record is then saved with both ids. If Claude Code
 workspace as untrusted (nothing started) and the new worktree is still exactly as created (its
 registration, branch and commit; no file of any kind added; nothing in progress) with nobody in
 it, spawn removes it, its branch and the record, so the same spawn can be rerun after the trust
-prompt. Any doubt keeps all of it, and a removal that fails half way is reported. Any other failure keeps them and says so; spawn never launches twice. The `claude`
-path is made absolute first, so the program checked is the one run from the worktree.
+prompt. It does the same when `claude --bg` failed in any other way without announcing a job
+(`launch_failed`; the message carries the first 300 characters of its stderr, sanitised). In both
+cases Claude Code must also list no job that is new since before the launch and has the agent's
+name, a folder in the worktree or no known folder. Any doubt keeps all of it, and a removal that
+fails half way is reported. A launch that timed out, was ended by a signal, or announced a job in
+any form is unconfirmed: it is never undone. Spawn never launches twice. The `claude` path is made absolute first, so the program checked is the one run from the worktree.
 
 **close** resolves an exact name or full session id among the records for the repository, and
 reconciles the record with Claude Code's list (same session id, name and worktree; any other
@@ -342,6 +358,9 @@ schema_version, command, ok, agent{session_id, job_id, name, repo, worktree, bra
 completed[], remaining[], attach_command, error{code, message, hint}
 ```
 
+`--task-file` reads the task as bytes, from a file or standard input, and decodes them as UTF-8
+without changing line ends or anything else.
+
 A spawn given `--model` or `--effort` also has `model` or `effort`, as requested; without the
 flag the key is absent. They are not kept in the agent's record.
 
@@ -350,6 +369,25 @@ no background agents, untrusted workspace, unsafe batch file), 4 refused, 130 in
 Records live in `~/.agentview/managed/<digest of the Claude home>/`, one JSON file per agent,
 written atomically and validated on every read; a record is evidence of ownership, and every
 location in it is re-derived and checked against Git before use.
+
+### History
+
+Every spawn and close whose arguments could be parsed appends one JSON line to
+`~/.agentview/history/<digest of the Claude home>.jsonl` when it ends:
+
+```text
+schema_version, time, command, result (done, refused or failed), code, name, repo, branch, base,
+session_id, job_id, commit, completed[]
+```
+
+`commit` is what a spawned branch started from, or the tip of the branch that close checked. Fields
+are `null` when not known by then. Error messages are left out, and a name or repository is kept only
+if it is a valid name or an existing path, because a misquoted command can put its task anywhere.
+The folder has mode 0700 and the files 0600. At 512 KiB the file becomes `.jsonl.1`, replacing the
+one before. Writers take an operating-system lock for up to a second; without it they still append,
+with a single write, but do not rotate. Any failure is ignored: the history is never evidence for
+close. `agentview log` skips lines that are not valid entries and counts them; with `--json` it prints
+`{schema_version, since, events[], skipped_lines}`.
 
 ## Terminal safety
 

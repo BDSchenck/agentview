@@ -47,7 +47,7 @@ merged.
 - **ACTIVITY**: the most recent tool calls across all agents, with file paths shown relative
   to their worktree.
 - **WORKTREES**: every worktree of every repository the agents touch, with a small branch
-  graph against trunk, ahead/behind counts, uncommitted changes, the agents working in it,
+  graph and ahead/behind counts against the main checkout's branch (origin for the main checkout), uncommitted changes, the agents working in it,
   and a **shared worktree** warning when two active agents are in the same one.
 - **TODAY**: how many sessions were active today, with their tool calls and tokens. Agents
   that have since closed still count.
@@ -81,6 +81,8 @@ agentview --watch         # full-screen, refreshes every second (q or Ctrl+C to 
 agentview --demo          # the synthetic demo above; no Claude Code needed
 agentview --demo --with-manager   # as in the animation: agentmanager's session beside it
 agentview --json          # the whole snapshot as JSON, for scripts and agents
+agentview --json --brief  # the same without recent tool calls, which are most of it
+agentview log --since 12h # what spawn and close did, including refusals
 agentview --root ~/code   # also show repositories under ~/code with no agent in them
 agentview --all           # also show other session kinds and ended sessions
 ```
@@ -105,8 +107,9 @@ This starts a Claude Code session named **agentmanager** with the readout beside
    agentview spawn api --repo . --base main --task "Add health responses and tests. Commit the finished work."
    ```
 
-   It can choose a `--model` and `--effort` for each, holds work that depends on another agent's,
-   and messages agents with corrections through Claude Code's own tools.
+   Longer tasks go in through `--task-file` (`-` for standard input), where the shell cannot
+   change them. It can choose a `--model` and `--effort` for each, holds work that depends on
+   another agent's, and messages agents with corrections through Claude Code's own tools.
 
 2. **It checks what comes back.** It reviews the diff against the task and runs the repository's
    checks before telling you the work is ready

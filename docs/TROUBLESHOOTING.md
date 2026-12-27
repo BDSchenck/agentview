@@ -25,6 +25,9 @@
 - **An agent does not react to agentmanager's message**: an agent started with
   `--ask-permissions` may hold it until you approve it, so open the agent. One whose process has
   ended cannot receive messages until you open it again (`claude attach <id>`).
+- **spawn says Claude Code did not start the agent**: it repeats Claude Code's reason, such as a usage
+  limit. The new worktree and branch are removed if they are untouched, so fix the cause and run the
+  same spawn again.
 - **spawn says the launch is unconfirmed**: the worktree and its record were kept. Check
   `claude agents` and the readout before trying again, so you don't start a second copy.
   `agentview close <name> --repo . --merged-into <base>` cleans up an unused worktree.

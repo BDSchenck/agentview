@@ -27,6 +27,24 @@ Without them Claude Code uses its own defaults. agentmanager leaves them out unl
 clearly simple or hard, or you say which to use. agentview checks the form of a model name, not
 whether your account can use it.
 
+## Giving an agent a longer task
+
+Inside double quotes, a shell expands backticks and `$`, so a task that mentions code can arrive
+changed. `--task-file` reads it from a UTF-8 file, or from standard input with `-`, and passes it on
+byte for byte (at most 8 KiB). Quote the heredoc's marker:
+
+```bash
+agentview spawn api --repo . --base main --task-file - <<'END_TASK'
+Make `GET /health` return $VERSION. Add tests. Commit the finished work.
+END_TASK
+```
+
+## When an agent does not start
+
+Spawn passes on the start of what Claude Code said. If the launch definitely failed, Claude Code lists
+no new job for it and the new worktree and branch are untouched, spawn removes them, so the same
+command can be run again. Otherwise it keeps them and says how to continue.
+
 ## Working with agentmanager
 
 You can hand agentmanager a whole piece of work and let it run:
@@ -49,6 +67,21 @@ Add rate limiting to the API and a settings page for it. Merge each part once it
 
 These are instructions to a Claude Code session, not guarantees. What `close` checks is enforced.
 
+## What happened while you were away
+
+Ask agentmanager, or run `agentview log --since 12h` (`30m`, `2d` and `1w` work too):
+
+```text
+2026-01-15 09:12 started: api in harbor from 4f1c2ab90 job 1b2c3d4e
+2026-01-15 10:40 close refused: api in harbor (unmerged)
+2026-01-15 10:52 closed: api in harbor merged at 9d03e7711
+```
+
+It holds what `agentview spawn` and `close` did, not what the agents did. A command whose arguments
+could not be read, or that was killed, leaves no entry. Agents of another Claude home
+(`CLAUDE_CONFIG_DIR`) have a history of their own. About a thousand to two thousand of the newest
+entries are kept. Delete `~/.agentview/history/` to clear it; nothing depends on it.
+
 ## What close checks
 
 Close stops the agent (`claude stop`), removes it from Claude Code's list (`claude rm`),
@@ -59,6 +92,9 @@ agentview cannot read enough to rule that out), or if the worktree has uncommitt
 `__pycache__`, or work that is not merged. If something changes after the agent is stopped,
 close keeps the worktree and branch and reports exactly which steps were done. Nothing is
 forced, and agentview never signals an agent's process itself.
+
+If agentmanager itself last ran a command inside the worktree, it counts as working there. Close then
+says so; any separate command run from the main checkout moves it out.
 
 Claude Code may end a finished agent's process by itself after a while. Close works then too: there
 is nothing left to stop, and every other check still applies.
@@ -128,7 +164,8 @@ Collecting a snapshot only reads: local Claude Code files, and local Git queries
 upload anything, install hooks or change any settings, and it strips escape sequences from
 everything it prints. `agentview spawn` and `close` change things on purpose: they create and remove worktrees and branches named `agentview/<name>`, start and
 stop agents through Claude Code's own commands, and keep a small record per agent (names, ids
-and paths, never the task) under `~/.agentview/`. Git
+and paths, never the task) under `~/.agentview/`, with a history of what they did (the same, plus
+times, commit ids and result codes) that only you can read. Git
 itself still honours your repository configuration, as it does for `git status` (Git LFS
 filters, for example), and that includes repositories agentview finds through an agent's
 working directory, not only the ones you name with `--root`. Prompts, paths and commands can
@@ -148,6 +185,9 @@ manager`, and any session you open from the readout, are Claude Code doing whate
 - The shared-worktree warning means two active agents are in one worktree, not that they
   touched the same file.
 - The branch graph is a schematic. The exact ahead/behind numbers are printed beside it.
+  They compare a linked worktree with the main checkout's branch, and the main checkout with
+  `origin/HEAD` (see [ARCHITECTURE.md](ARCHITECTURE.md#git)). The trunk named beside a repository is
+  the main checkout's.
 - spawn and close manage only agents that spawn started, in the repository you name; they
   never adopt other sessions. Merging is left to ordinary Git. Close refuses rather than
   forcing anything, so cleaning up abandoned work is a manual job.

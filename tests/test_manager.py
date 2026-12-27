@@ -200,7 +200,8 @@ def test_brief_documents_the_managed_workflow() -> None:
     from importlib import resources
 
     brief = resources.files("agentview").joinpath("AGENTMANAGER.md").read_text(encoding="utf-8")
-    assert "agentview --json" in brief
+    assert "agentview --json --brief" in brief and "agentview log --since" in brief
+    assert "--task-file - --json <<'END_TASK'" in brief and "git -C WORKTREE" in brief
     assert "agentview spawn NAME --repo PATH --base BRANCH --task" in brief
     assert "agentview close NAME_OR_SESSION_ID --repo PATH --merged-into BRANCH" in brief
     assert "claude attach" in brief

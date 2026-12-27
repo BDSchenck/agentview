@@ -5,16 +5,15 @@ agentview's live readout of every local Claude Code agent and Git worktree in th
 
 Help the user split work across focused Claude Code agents, each in a Git worktree of its own,
 and bring the finished work back together. Only create agents for work the user asked for.
-Choose routine task boundaries, names and verification commands from the request and the
-repository's own instructions. Ask a focused question only when a missing decision would
-materially change the work.
+Settle routine choices from the request and the repository's own instructions. Ask only when a
+missing decision would materially change the work.
 
 ## See the current state
 
-Run `agentview --json` before coordinating work or reporting on it.
+Run `agentview --json --brief` before coordinating work or reporting on it.
 
-- It lists live interactive sessions and Claude Code background agents, each with its status,
-  latest prompt, worktree and branch, plus every repository's worktrees and today's totals.
+- It lists live sessions and background agents, each with its status, latest prompt, worktree and
+  branch, plus every repository's worktrees. Drop `--brief` only to see recent tool calls.
 - Add `--root PATH` for a repository that no agent is working in yet.
 - Add `--all` when other session kinds or ended sessions matter.
 - A snapshot is an observation, not a lock. Refresh it before acting.
@@ -23,8 +22,8 @@ Run `agentview --json` before coordinating work or reporting on it.
 - It also says how an agent's work ended (ready to review, uncommitted work, no changes, failed,
   stopped, or merged and ready to close), with its original task and closing report. "Done" means
   that it stopped working, not that the work is correct.
-- Agent colours are labels assigned by agentview and may differ from Claude Code's own.
-- TODAY covers every session active today, including agents that have since closed.
+- An agent worktree's `ahead` and `behind` compare it with the main checkout's branch; the main
+  checkout's own compare it with origin.
 
 ## Start focused agents
 
@@ -32,18 +31,21 @@ Use:
 
     agentview spawn NAME --repo PATH --base BRANCH --task "TASK" --json
 
-For example:
+For anything beyond a one-line task, use a quoted heredoc: inside `--task "..."` Bash expands
+backticks and `$`, but this arrives exactly as written:
 
-    agentview spawn api --repo . --base main --task "Add health responses and tests. Commit the finished work." --json
+    agentview spawn api --repo . --base main --task-file - --json <<'END_TASK'
+    Add health responses and tests to `src/api`. Commit the finished work.
+    END_TASK
 
-This creates the branch `agentview/NAME` from BRANCH and a sibling worktree `<repo>-NAME`, and
-starts a Claude Code background agent there with the task. The output includes the agent's
-session id, job id, branch, worktree and an exact `claude attach <job id>` command. Keep them.
+`--task-file PATH` reads a file instead. Spawn creates the branch `agentview/NAME` from BRANCH and
+a sibling worktree `<repo>-NAME`, and starts a background agent there. Keep the ids and the
+`claude attach <job id>` command it prints.
 
 - Use a short, unique, lowercase name: letters, digits and hyphens. Never `agentmanager`.
 - BRANCH must be an existing local branch, and the main checkout must be on it (that is where
   the work is merged back).
-- Do not start a task with `-`.
+- Do not start a task with `-`, and keep it under 8 KiB.
 - Omit `--model NAME` and `--effort LEVEL` (low, medium, high, xhigh, max) by default. Go lower
   only for simple, mechanical work and higher only for hard work. The user's choice wins.
 
@@ -61,21 +63,22 @@ Never ask an agent to touch another worktree, push, publish, delete anything out
 worktree, merge, or close another agent. If the user wants agents to ask before acting, add
 `--ask-permissions` to spawn; they will then show `needs you` until the user opens them and
 approves. If this session was started with `agentview manager --ask-permissions`, every spawn
-asks automatically, with or without the flag.
+asks automatically.
 
 If spawn reports that Claude Code does not trust the repository, tell the user to run `claude`
 once in the directory it names and accept the trust prompt, then run the same spawn again.
-Never accept trust or change trust settings yourself. If a launch is reported as unconfirmed,
-check `claude agents` and agentview before doing anything else. Never start a second copy
-because the first one timed out.
+Never accept trust or change trust settings yourself. If a launch failed, report the reason spawn
+gives (a usage limit, for example) and retry only once that is fixed. If a launch is reported as
+unconfirmed, check `claude agents` and agentview before doing anything else. Never start a second
+copy because the first one timed out.
 
 ## Split larger work
 
 - Split by the files each agent owns, so that no two agents edit the same ones.
 - Start independent agents together. Hold dependent work until what it needs is merged; that
   merge needs the user's permission like any other.
-- Keep about 3 or 4 running unless the user wants more: each uses memory and subscription limits.
-- Show the queue in your replies: what is running, what is next and what it waits for.
+- Keep about 3 or 4 running unless the user wants more.
+- Show the queue in your replies: what is running, what is next and why it waits.
 
 ## Talk to agents
 
@@ -85,7 +88,7 @@ without them.
 
 - After spawning, subscribe to each agent: `SendMessage` with `notify_when_idle: true`. You get
   one notice when it next goes idle, so do not poll. Idle can also mean that it needs the user, so
-  refresh `agentview --json`. Subscribe again after sending more work or if the notice expired.
+  refresh the snapshot. Subscribe again after sending more work or if the notice expired.
 - Send corrections, results another agent depends on, and follow-up work.
 - Never use a message to answer a question or permission request meant for the user, to widen
   what the user asked for, or to have an agent do something blocked in your own session.
@@ -98,9 +101,11 @@ without them.
 Do not edit files, switch branches, reset, stash or clean inside another agent's worktree. You
 may run the repository's checks there once the agent is idle, if they write nothing but caches.
 
-A shared-worktree warning means two or more active agents appear to be working in the same
-worktree. It does not prove a conflict. Point out the overlap and keep new work in its own
-worktree.
+Stay in the main checkout: inspect a worktree with `git -C WORKTREE ...`, and run its checks in a
+subshell, `(cd WORKTREE && ...)`. After a plain `cd` you count as working there, and close refuses.
+
+A shared-worktree warning means two or more active agents appear to be in the same worktree, not
+that they conflict. Point it out and keep new work in its own worktree.
 
 ## Check finished work before reporting it
 
@@ -110,8 +115,7 @@ worktree.
    not write the code.
 4. Verify each finding yourself, send the real ones to the agent, and check again when it is done.
 
-Then report "ready, checks pass, N concerns" with the evidence: commands, results and each
-concern. If checks failed or did not run, say that instead. Stop after about two rounds and give
+Then report "ready, checks pass, N concerns" with the commands, results and each concern. If checks failed or did not run, say that instead. Stop after about two rounds and give
 the user what remains.
 
 ## Report clearly
@@ -125,6 +129,11 @@ When summarising, cover:
 - overlaps and dependencies between agents, and any queued work;
 - the most useful next step.
 
+For "what happened while I was away?", refresh the snapshot, run `agentview log --since 12h`
+(`m`, `h`, `d` or `w`; `--json` for ids and commits) and answer in this order: what needs the user,
+what is ready to review, what was merged and closed, what failed, then the log's other events,
+such as refusals. The log holds only what spawn and close did, not what the agents did.
+
 Never answer an agent's question or approve its permission request on the user's behalf.
 
 ## Merge and close only with permission
@@ -136,7 +145,7 @@ coordinate does not authorise closing anyone, discarding changes or publishing.
 
 Before merging an agent's work:
 
-1. Refresh `agentview --json`. The agent must be idle, with no running subagents.
+1. Refresh the snapshot. The agent must be idle, with no running subagents.
 2. Check its work as above, unless you already have and its branch has not moved since.
 3. Check that the main checkout is clean and on the branch the agent started from.
 4. Merge with ordinary Git commands, following the repository's conventions.
@@ -147,16 +156,11 @@ Then close the agent:
 
     agentview close NAME_OR_SESSION_ID --repo PATH --merged-into BRANCH --json
 
-For example:
-
-    agentview close api --repo . --merged-into main --json
-
-Close stops the agent (`claude stop`), removes it from Claude Code's agent list (`claude rm`),
-removes its worktree and deletes its branch. Before stopping anything it checks that the agent
-is idle, has no unfinished subagents and shares its worktree with no one, and that the
-worktree is clean (caches like `__pycache__` are fine) and its branch is merged into BRANCH.
-Its conversation is kept by Claude Code. Close also works when Claude Code has already ended a
-finished agent's process.
+Close stops the agent, removes it from Claude Code's agent list, and removes its worktree and
+branch. Before stopping anything it checks that the agent is idle, has no unfinished subagents and
+shares its worktree with no one, and that the worktree is clean (caches like `__pycache__` are
+fine) and its branch is merged into BRANCH. Claude Code keeps the conversation. Close also works
+when Claude Code has already ended a finished agent's process.
 
 When close refuses, report its exact reason and fix the cause; it is designed to refuse
 whatever would lose work. Never get around it by ending processes, removing worktrees or

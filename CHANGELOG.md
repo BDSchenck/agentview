@@ -28,6 +28,20 @@
   in WSL.
 - `agentview close` treats an ignored `.venv` folder as regenerable, like `node_modules`, and
   removes it with the worktree.
+- `agentview log [--since 12h] [--json]` shows what spawn and close did, including refusals and
+  their codes. They now keep this history in a private file of limited size under `~/.agentview/`:
+  names, repositories, branches, ids, times and commit ids, never task text.
+- `agentview spawn --task-file PATH` reads the task from a file, or from standard input with `-`,
+  exactly as written, so a shell cannot expand anything in it.
+- When Claude Code fails to start an agent, spawn passes on its reason. If the launch definitely
+  failed and nothing has touched the new worktree and branch, spawn removes them again so that a
+  retry works. A launch that may have succeeded is still never undone.
+- `agentview --json --brief` leaves out the `activity` list, which is most of the snapshot.
+- Linked worktrees' graph, `ahead` and `behind` now compare them with the main checkout's branch
+  instead of `origin/HEAD`, so a new worktree no longer looks ahead by commits that are not pushed
+  yet. The main checkout is still compared with origin.
+- When close refuses only because agentmanager's own last command ran in the worktree, it says how
+  to move out of it.
 
 ## 0.1.0 (2026-11-29)
 
