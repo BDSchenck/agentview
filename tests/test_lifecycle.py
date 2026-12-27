@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from agentview import lifecycle
-from agentview.claude import ClaudeClient
+from agentview.claude import ClaudeClient, ClaudeError
 from agentview.demo.world import _remove_tree
 from agentview.git_control import GitControl
 from agentview.lifecycle import EXIT_FAILED, EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE
@@ -134,6 +134,39 @@ def test_spawn_rejects_bad_input_before_anything(rig: Rig, name: str, task: str)
     out = rig.spawn(name, task)
     assert out.exit_code == EXIT_INVALID
     assert rig.fake.calls == [] and rig.branches() == ["main"]
+
+
+def test_spawn_passes_model_and_effort_and_reports_them(rig: Rig) -> None:
+    out = rig.spawn(model="opus[1m]", effort="xhigh")
+    assert out.error is None, out.error and out.error.message
+    launch = next(c for c in rig.fake.calls if c[1] == "--bg")
+    assert launch == [
+        "claude", "--bg", "-n", "api", "--model", "opus[1m]", "--effort", "xhigh",
+        "--dangerously-skip-permissions", TASK,
+    ]  # fmt: skip
+    payload = out.to_json()
+    assert payload["model"] == "opus[1m]" and payload["effort"] == "xhigh"
+    rig.finish_work()
+    assert rig.close().error is None  # the record's format is unchanged
+
+
+@pytest.mark.parametrize(
+    ("choice", "code"),
+    [
+        ({"model": "--resume"}, "invalid_model"),
+        ({"model": ""}, "invalid_model"),
+        ({"model": "a&calc"}, "invalid_model"),
+        ({"model": "opus", "effort": "extreme"}, "invalid_effort"),
+        ({"effort": ""}, "invalid_effort"),
+    ],
+)
+def test_spawn_rejects_a_bad_model_or_effort_before_anything(
+    rig: Rig, choice: dict[str, str], code: str
+) -> None:
+    out = rig.spawn(**choice)
+    assert out.exit_code == EXIT_INVALID and out.error.code == code
+    assert rig.fake.calls == [] and rig.branches() == ["main"]
+    assert not {"model", "effort"} & set(out.to_json())
 
 
 @pytest.mark.parametrize("conflict", ["branch", "path", "record"])
@@ -718,6 +751,108 @@ def test_close_finishes_cleanup_when_the_job_is_already_gone(rig: Rig) -> None:
     assert [c for c in rig.fake.subcommands() if c in ("stop", "rm")] == []
 
 
+@pytest.mark.parametrize("leftover", [False, True])
+def test_close_after_claude_code_ended_the_finished_process(rig: Rig, leftover: bool) -> None:
+    """Still listed as done, with no pid; at most a crashed process's registry entry is left."""
+    rig.spawn()
+    rig.finish_work()
+    rig.fake.end_process("00000001")
+    if leftover:
+        gone = subprocess.Popen(["git", "--version"], stdout=subprocess.DEVNULL)
+        gone.wait()
+        rig.fake.write_registry(rig.fake.jobs["00000001"], pid=gone.pid)
+    out = rig.close()
+    assert out.error is None, out.error and out.error.message
+    assert out.completed == [
+        "session_removed",
+        "worktree_removed",
+        "branch_deleted",
+        "record_deleted",
+    ]
+    assert out.remaining == [] and rig.fake.jobs == {}
+    assert not rig.worker.exists() and rig.branches() == ["main"]
+    assert "stop" not in rig.fake.subcommands()  # there is nothing to stop
+
+
+@pytest.mark.parametrize(
+    ("trouble", "code"),
+    [
+        ("modified", "dirty_worktree"),
+        ("untracked", "dirty_worktree"),
+        ("ignored", "ignored_files"),
+        ("unmerged", "unmerged"),
+        ("subagent", "active_subagents"),
+        ("visitor", "foreign_occupant"),
+        ("registered", "agent_state_unknown"),
+    ],
+)
+def test_an_ended_process_relaxes_no_guard(rig: Rig, trouble: str, code: str) -> None:
+    rig.spawn()
+    rig.finish_work()
+    rig.fake.end_process("00000001")
+    job = rig.fake.jobs["00000001"]
+    if trouble == "modified":
+        (rig.worker / "health.py").write_text("OK = 500\n")
+    elif trouble == "untracked":
+        (rig.worker / "notes.txt").write_text("keep me\n")
+    elif trouble == "ignored":
+        commit_file(rig.worker, ".gitignore", "*.env\n", "Ignore env")
+        git(rig.repo, "merge", "-q", "--no-ff", "--no-edit", "agentview/api")
+        (rig.worker / "local.env").write_text("SECRET=1\n")
+    elif trouble == "unmerged":
+        commit_file(rig.worker, "late.py", "x\n", "late")
+    elif trouble == "subagent":
+        write_child(rig, job.session_id, rig.worker)
+    elif trouble == "visitor":
+        visitor = "99999999-0000-4000-8000-000000000000"
+        write_session(rig.home, "v.json", sessionId=visitor, cwd=str(rig.worker), name="visitor")
+    else:
+        rig.fake.write_registry(job)  # a live process still claims the session
+    out = rig.close()
+    assert out.exit_code == EXIT_REFUSED and out.error.code == code
+    assert rig.worker.is_dir() and "agentview/api" in rig.branches()
+    assert not {"stop", "rm"} & set(rig.fake.subcommands())
+
+
+@pytest.mark.parametrize("late_work", [False, True])
+def test_close_when_the_process_ends_just_before_the_stop(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, late_work: bool
+) -> None:
+    """``claude stop`` fails on an exited job; that is no reason to refuse, but any change is."""
+    rig.spawn()
+    rig.finish_work()
+    real = rig.claude.stop
+
+    def stop(job_id: str) -> None:
+        rig.fake.end_process(job_id)
+        if late_work:
+            commit_file(rig.worker, "late.py", "x\n", "late")
+        real(job_id)
+
+    monkeypatch.setattr(rig.claude, "stop", stop)
+    out = rig.close()
+    if late_work:
+        assert out.error.code == "changed_during_close" and rig.worker.is_dir()
+    else:
+        assert out.error is None and out.completed[0] == "session_stopped"
+        assert not rig.worker.exists()
+
+
+def test_a_failed_stop_of_a_running_job_is_still_a_failure(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.spawn()
+    rig.finish_work()
+
+    def stop(job_id: str) -> None:
+        raise ClaudeError(1, "stop_failed", "no")
+
+    monkeypatch.setattr(rig.claude, "stop", stop)
+    out = rig.close()
+    assert out.error.code == "stop_failed" and rig.worker.is_dir()
+    assert "rm" not in rig.fake.subcommands()
+
+
 def test_close_keeps_the_worktree_if_it_changes_while_stopping(rig: Rig) -> None:
     rig.spawn()
     rig.finish_work()
@@ -795,6 +930,21 @@ def test_json_result_shape_and_safety(rig: Rig) -> None:
     out.error = lifecycle.LifecycleError(1, "x", "bad \x1b[31mred\x1b[0m", "hint\x07")
     text = json.dumps(out.to_json())
     assert "\\u001b" not in text and "\\u0007" not in text
+
+
+def test_the_command_line_passes_model_and_effort_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str | None, str | None]] = []
+
+    def spawn(name: str, *, model: str | None, effort: str | None, **kwargs: object):
+        seen.append((model, effort))
+        return lifecycle.Outcome("spawn", error=lifecycle.LifecycleError(1, "x", "x"))
+
+    monkeypatch.setattr(lifecycle, "spawn", spawn)
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
+    argv = ["api", "--repo", ".", "--base", "main", "--task", "t"]
+    lifecycle.main("spawn", argv)
+    lifecycle.main("spawn", [*argv, "--model", "sonnet", "--effort", "low"])
+    assert seen == [(None, None), ("sonnet", "low")]
 
 
 def test_close_only_takes_ask_permissions_on_spawn() -> None:

@@ -5,7 +5,7 @@ spawn
     Creates the branch ``agentview/NAME`` and the sibling worktree ``<repo>-NAME`` from
     ``--base``, then starts a Claude Code background agent there with the task. Permissions
     are bypassed unless ``--ask-permissions`` is given: the worktree is what keeps the agent's
-    changes apart from everyone else's.
+    changes apart from everyone else's. ``--model`` and ``--effort`` are passed on to Claude Code.
 
 close
     Refuses unless the agent is idle (or already stopped), has no running subagents, shares
@@ -28,7 +28,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from agentview.claude import ClaudeClient, ClaudeError, NativeAgent, task_problem
+from agentview.claude import (
+    EFFORT_LEVELS,
+    ClaudeClient,
+    ClaudeError,
+    NativeAgent,
+    effort_problem,
+    model_problem,
+    task_problem,
+)
 from agentview.git_control import GitControl, GitError, Repository
 from agentview.managed import (
     SESSION_ID,
@@ -66,6 +74,8 @@ class Outcome:
     completed: list[str] = field(default_factory=list)
     remaining: list[str] = field(default_factory=list)
     attach_command: str | None = None
+    model: str | None = None  # spawn: as requested; None leaves the choice to Claude Code
+    effort: str | None = None
     error: LifecycleError | None = None
 
     @property
@@ -79,6 +89,7 @@ class Outcome:
 
     def to_json(self) -> dict[str, object]:
         agent = self.agent
+        requested = {"model": self.model, "effort": self.effort}
         return {
             "schema_version": SCHEMA_VERSION,
             "command": self.command,
@@ -97,6 +108,7 @@ class Outcome:
             "completed": list(self.completed),
             "remaining": list(self.remaining),
             "attach_command": self.attach_command,
+            **{key: value for key, value in requested.items() if value is not None},
             "error": None
             if self.error is None
             else {
@@ -140,9 +152,13 @@ def spawn(
     git: GitControl,
     home: Path,
     ask_permissions: bool = False,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> Outcome:
     outcome = Outcome("spawn", remaining=["worktree_create", "session_start"])
     try:
+        _check_choices(model, effort)
+        outcome.model, outcome.effort = model, effort
         _spawn(outcome, name, repo, base, task, store, claude, git, home, ask_permissions)
     except (ClaudeError, GitError, RecordError) as exc:
         outcome.error = _wrap(exc)
@@ -151,6 +167,15 @@ def spawn(
     except KeyboardInterrupt:
         outcome.error = _interrupted()
     return outcome
+
+
+def _check_choices(model: str | None, effort: str | None) -> None:
+    if model is not None and (problem := model_problem(model)):
+        raise LifecycleError(EXIT_INVALID, "invalid_model", f"Invalid model {model!r}: {problem}.")
+    if effort is not None and (problem := effort_problem(effort)):
+        raise LifecycleError(
+            EXIT_INVALID, "invalid_effort", f"Invalid effort {effort!r}: {problem}."
+        )
 
 
 def _spawn(
@@ -174,7 +199,12 @@ def _spawn(
         )
     if problem := task_problem(task):
         raise LifecycleError(EXIT_INVALID, "invalid_task", f"Invalid task: {problem}.")
-    claude.check_command(claude.background_command(name, task, ask_permissions=ask_permissions))
+    model, effort = outcome.model, outcome.effort
+    claude.check_command(
+        claude.background_command(
+            name, task, ask_permissions=ask_permissions, model=model, effort=effort
+        )
+    )
     repository = git.repository(repo_arg.absolute())
     main = repository.main
     if not git.valid_branch_name(main, base):
@@ -217,7 +247,13 @@ def _spawn(
         outcome.done("worktree_created", "worktree_create")
         try:
             job_id = claude.start_background(
-                cwd=path, name=name, task=task, ask_permissions=ask_permissions, trust_dir=main
+                cwd=path,
+                name=name,
+                task=task,
+                ask_permissions=ask_permissions,
+                trust_dir=main,
+                model=model,
+                effort=effort,
             )
         except ClaudeError as exc:
             if exc.code == "workspace_untrusted":
@@ -496,7 +532,7 @@ def _close(
             assert record.job_id is not None
             native = _check_agent(record, claude, home)  # it may have resumed during the checks
             if native is not None and native.running:
-                claude.stop(record.job_id)
+                _stop(record.job_id, claude)
                 claude.wait_stopped(record.job_id)
                 outcome.done("session_stopped", "session_stop")  # stopped, whatever follows
                 # Claude Code removes the registry entry shortly after the job stops.
@@ -546,6 +582,20 @@ def _close(
         outcome.done("branch_deleted", "branch_delete")
         store.delete(record)
         outcome.done("record_deleted", "record_delete")
+
+
+def _stop(job_id: str, claude: ClaudeClient) -> None:
+    """``claude stop``, which fails on a job whose process has just ended by itself (Claude Code
+    ends finished, unattached ones after a while). That job is stopped, which is what was asked;
+    the caller still confirms it and repeats every check."""
+    try:
+        claude.stop(job_id)
+    except ClaudeError as exc:
+        if exc.code != "stop_failed":
+            raise
+        job = claude.find(job_id)
+        if job is not None and job.running:
+            raise
 
 
 def _native(record: ManagedAgent, claude: ClaudeClient) -> NativeAgent | None:
@@ -762,6 +812,14 @@ def build_parser(command: Command) -> argparse.ArgumentParser:
         parser.add_argument("--base", required=True, help="the local branch to start from")
         parser.add_argument("--task", required=True, help="what the agent should do")
         parser.add_argument(
+            "--model", metavar="NAME", help="the agent's model (default: Claude Code's own choice)"
+        )
+        parser.add_argument(
+            "--effort",
+            metavar="LEVEL",
+            help=f"{', '.join(EFFORT_LEVELS)} (default: Claude Code's own choice)",
+        )
+        parser.add_argument(
             "--ask-permissions",
             action="store_true",
             help="keep Claude Code's permission prompts (default: bypassed)",
@@ -841,6 +899,8 @@ def main(command: Command, argv: list[str]) -> int:
                 # A manager started with --ask-permissions makes its workers ask as well.
                 ask_permissions=args.ask_permissions
                 or os.environ.get("AGENTVIEW_ASK_PERMISSIONS") == "1",
+                model=args.model,
+                effort=args.effort,
             )
         else:
             outcome = close(

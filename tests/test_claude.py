@@ -13,6 +13,8 @@ from agentview.claude import (
     ClaudeClient,
     ClaudeError,
     claude_environment,
+    effort_problem,
+    model_problem,
     parse_inventory,
     parse_launch,
     task_problem,
@@ -82,6 +84,44 @@ def test_command_bypasses_permissions_unless_asked() -> None:
     assert "--dangerously-skip-permissions" not in client.background_command(
         "api", "t", ask_permissions=True
     )
+
+
+def test_model_and_effort_are_passed_before_the_task() -> None:
+    assert ClaudeClient("claude").background_command(
+        "api", "t", ask_permissions=True, model="opus", effort="high"
+    ) == ["claude", "--bg", "-n", "api", "--model", "opus", "--effort", "high", "t"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "opus",
+        "opus[1m]",
+        "claude-opus-5-6",
+        "claude-opus-4-1@20250805",
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/abc",
+    ],
+)
+def test_model_names_that_are_accepted(model: str) -> None:
+    assert model_problem(model) is None
+    # Nothing accepted may be refused later, or interpreted, by a Windows batch-file claude.
+    client = ClaudeClient("C:/npm/claude.cmd")
+    client.check_command(client.background_command("a", "t", ask_permissions=False, model=model))
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["", " ", "-p", "--bg", "[x]", "a b", "opus\n", "a\0", "opüs", "a" * 201]
+    + [f"a{c}b" for c in "\"%!^&|<>'`$;,=()*?~\\\r\n\t"],
+)
+def test_model_names_that_are_refused(model: str) -> None:
+    assert model_problem(model) is not None
+
+
+def test_effort_levels() -> None:
+    assert all(effort_problem(e) is None for e in ("low", "medium", "high", "xhigh", "max"))
+    assert all(effort_problem(e) for e in ("", "High", "-low", "low ", "low\n", "ultra"))
 
 
 def test_runs_argv_without_a_shell_in_the_worktree(tmp_path: Path) -> None:
