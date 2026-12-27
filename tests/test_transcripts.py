@@ -79,6 +79,30 @@ def test_doing_phrases() -> None:
     assert doing_phrase("mcp__thing", {}) == "running mcp__thing"
 
 
+@pytest.mark.parametrize(
+    ("command", "shown"),
+    [
+        ("cd /w/api && make check", "make check"),
+        ("cd /w/api; make check", "make check"),
+        ("cd /w/api\nmake check\nmake more", "make check"),
+        ("cd /w/api &&\n  make check", "make check"),
+        ("cd /w/api && \\\n  make check", "make check"),
+        ("  cd '/w/my api' && make check", "make check"),
+        ('cd "$(git rev-parse --show-toplevel)" && make check', "make check"),
+        ("cd /w/my\\ api && make check", "make check"),
+        ("cd C:\\w\\api; dotnet build", "dotnet build"),
+        ("cd /w && cd api && make check", "make check"),
+        ("cd /w/api", "cd /w/api"),
+        ("cd /w/api && ", "cd /w/api &&"),
+        ("cd /w/api || exit 1", "cd /w/api || exit 1"),
+        ("make && cd /w && ls", "make && cd /w && ls"),
+        ("cdk deploy && ls", "cdk deploy && ls"),
+    ],
+)
+def test_a_leading_cd_does_not_hide_the_command(command: str, shown: str) -> None:
+    assert activity_target("Bash", {"command": command}) == (shown, "command")
+
+
 def test_activity_targets() -> None:
     assert activity_target("Bash", {"command": "echo hi\necho there"}) == ("echo hi", "command")
     assert activity_target("Edit", {"file_path": "/x/y.py"}) == ("/x/y.py", "file")
