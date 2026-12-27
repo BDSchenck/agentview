@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -10,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from agentview import manager
+from agentview.sources.transcripts import MAX_LINE_BYTES
+from conftest import transcript_path, write_jsonl
 
 
 def test_view_command_forwards_options() -> None:
@@ -262,6 +265,45 @@ def test_last_conversation_is_the_newest_answered_agentmanager(tmp_path: Path) -
     _conversation(home, cwd, "blank", 10, "agentmanager", answered=False)
     _conversation(home, tmp_path / "elsewhere", "other", 0, "agentmanager")
     assert manager.last_conversation(home, cwd) == "wanted"
+
+
+def test_last_conversation_finds_a_name_more_than_four_mib_back(tmp_path: Path) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    _conversation(home, cwd, "older", 50, "agentmanager")
+    path = transcript_path(home, str(cwd), "newest")
+    name = {"type": "agent-name", "agentName": "agentmanager"}
+    filler = [{"type": "user", "message": "x" * (512 * 1024)}] * 8
+    write_jsonl(path, [name, *filler, {"type": "assistant"}])
+    os.utime(path, (1_800_000_000, 1_800_000_000))
+    assert manager.last_conversation(home, cwd) == "newest"
+
+    write_jsonl(path, [{"type": "agent-name", "agentName": "worker"}], mode="a")
+    os.utime(path, (1_800_000_000, 1_800_000_000))
+    assert manager.last_conversation(home, cwd) == "older"
+
+
+def test_last_conversation_skips_bad_names_and_finds_an_earlier_answer(tmp_path: Path) -> None:
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    path = transcript_path(home, str(cwd), "wanted")
+    name = {"type": "agent-name", "agentName": "agentmanager", "pad": "x" * 600_000}
+    rename = {"type": "agent-name", "agentName": "worker"}
+    huge = {**rename, "pad": "x" * MAX_LINE_BYTES}
+    write_jsonl(path, [{"type": "assistant"}, rename, name, huge])
+    with path.open("ab") as fh:
+        fh.write(b'{"type":"agent-name",\xff}\n')
+        fh.write(json.dumps(rename).encode())  # no newline yet
+    assert manager.last_conversation(home, cwd) == "wanted"
+
+
+def test_a_recent_name_and_answer_need_only_the_tail() -> None:
+    class Transcript(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            assert self.tell() > 0  # the start is never read
+            return super().read(size)
+
+    tail = b'{"type":"agent-name","agentName":"agentmanager"}\n{"type":"assistant"}\n'
+    with Transcript(b'{"type":"user"}\n' * 100_000 + tail) as fh:
+        assert manager._answered_manager(fh)
 
 
 def test_claude_command_resumes_and_connects() -> None:
