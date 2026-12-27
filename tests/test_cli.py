@@ -89,10 +89,10 @@ def test_demo_json_non_interactive(capsys) -> None:
 
 
 def test_spawn_and_close_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    from agentview import lifecycle
+    from agentview import commands
 
     seen: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(lifecycle, "main", lambda command, argv: seen.append((command, argv)) or 0)
+    monkeypatch.setattr(commands, "main", lambda command, argv: seen.append((command, argv)) or 0)
     assert cli.main(["spawn", "api", "--json"]) == 0
     assert cli.main(["close", "api"]) == 0
     assert seen == [("spawn", ["api", "--json"]), ("close", ["api"])]

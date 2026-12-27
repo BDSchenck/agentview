@@ -499,15 +499,15 @@ def main(argv: list[str] | None = None) -> int:
 
         return manager_main(argv[1:])
     if argv and argv[0] in ("spawn", "close"):
-        from agentview.lifecycle import main as lifecycle_main
+        from agentview.commands import main as command_main
 
-        return lifecycle_main("spawn" if argv[0] == "spawn" else "close", argv[1:])
+        return command_main("spawn" if argv[0] == "spawn" else "close", argv[1:])
     if argv and argv[0] == "send":
-        from agentview.followup import send_main
+        from agentview.commands import send_main
 
         return send_main(argv[1:])
     if argv and argv[0] == "wait":
-        from agentview.followup import wait_main
+        from agentview.commands import wait_main
 
         return wait_main(argv[1:])
     if argv and argv[0] == "log":

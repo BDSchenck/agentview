@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from agentview import history, lifecycle
+from agentview import close, commands, history, lifecycle, spawn
 from agentview.claude import ClaudeClient, ClaudeError
 from agentview.demo.world import _remove_tree
 from agentview.git_control import GitControl
@@ -51,7 +51,7 @@ class Rig:
         return subprocess.run(command, **kwargs)
 
     def spawn(self, name: str = "api", task: str = TASK, **kw) -> lifecycle.Outcome:
-        return lifecycle.spawn(
+        return spawn.spawn(
             name,
             repo=self.repo,
             base=kw.pop("base", "main"),
@@ -64,7 +64,7 @@ class Rig:
         )
 
     def close(self, selector: str = "api", merged_into: str = "main") -> lifecycle.Outcome:
-        return lifecycle.close(
+        return close.close(
             selector,
             repo=self.repo,
             merged_into=merged_into,
@@ -543,14 +543,14 @@ def test_rollback_looks_at_the_checkout_last(rig: Rig, monkeypatch: pytest.Monke
     (rig.repo / ".gitignore").write_text("*.log\n")
     git(rig.repo, "add", ".gitignore")
     git(rig.repo, "commit", "-q", "-m", "ignore logs")
-    real = lifecycle._occupancy
+    real = spawn.registry_occupancy
 
     def slow(*args):  # type: ignore[no-untyped-def]
         seen = real(*args)
         (rig.worker / "build.log").write_text("late")
         return seen
 
-    monkeypatch.setattr(lifecycle, "_occupancy", slow)
+    monkeypatch.setattr(spawn, "registry_occupancy", slow)
     rig.fake.launch_error = UNTRUSTED
     assert "were kept" in rig.spawn().error.hint
     assert (rig.worker / "build.log").read_text() == "late"
@@ -736,14 +736,14 @@ def test_close_refuses_when_claude_and_the_registry_disagree(rig: Rig) -> None:
 def test_close_rechecks_status_right_before_stopping(rig: Rig, monkeypatch) -> None:
     rig.spawn()
     rig.finish_work()
-    real = lifecycle._check_git
+    real = close._check_git
 
     def user_resumes(*args, **kwargs):  # the user attaches and gives it more work meanwhile
         tip = real(*args, **kwargs)
         rig.fake.set_status("00000001", "busy")
         return tip
 
-    monkeypatch.setattr(lifecycle, "_check_git", user_resumes)
+    monkeypatch.setattr(close, "_check_git", user_resumes)
     out = rig.close()
     assert out.error.code == "agent_busy" and "stop" not in rig.fake.subcommands()
 
@@ -989,7 +989,7 @@ def test_commands_started_together_queue_for_the_lock(rig: Rig) -> None:
 
 
 def test_parser_errors_are_one_json_object(capsys: pytest.CaptureFixture[str]) -> None:
-    code = lifecycle.main("spawn", ["api", "--json"])
+    code = commands.main("spawn", ["api", "--json"])
     assert code == EXIT_INVALID
     out = capsys.readouterr().out
     assert out.count("\n") == 1
@@ -1017,22 +1017,22 @@ def test_the_command_line_passes_model_and_effort_on(monkeypatch: pytest.MonkeyP
         seen.append((model, effort))
         return lifecycle.Outcome("spawn", error=lifecycle.LifecycleError(1, "x", "x"))
 
-    monkeypatch.setattr(lifecycle, "spawn", spawn)
-    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(commands, "spawn", spawn)
+    monkeypatch.setattr(commands.shutil, "which", lambda name: f"/usr/bin/{name}")
     argv = ["api", "--repo", ".", "--base", "main", "--task", "t"]
-    lifecycle.main("spawn", argv)
-    lifecycle.main("spawn", [*argv, "--model", "sonnet", "--effort", "low"])
+    commands.main("spawn", argv)
+    commands.main("spawn", [*argv, "--model", "sonnet", "--effort", "low"])
     assert seen == [(None, None), ("sonnet", "low")]
 
 
 def test_close_only_takes_ask_permissions_on_spawn() -> None:
     assert (
-        lifecycle.build_parser("spawn")
+        commands.build_parser("spawn")
         .parse_args(["a", "--repo", ".", "--base", "main", "--task", "t", "--ask-permissions"])
         .ask_permissions
     )
     with pytest.raises(lifecycle.LifecycleError):
-        lifecycle.build_parser("close").parse_args(
+        commands.build_parser("close").parse_args(
             ["a", "--repo", ".", "--merged-into", "main", "--ask-permissions"]
         )
 
@@ -1040,10 +1040,10 @@ def test_close_only_takes_ask_permissions_on_spawn() -> None:
 @pytest.fixture
 def cli_rig(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
     """The command line wired to the rig's fake claude."""
-    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(lifecycle, "claude_home", lambda: rig.home)
-    monkeypatch.setattr(lifecycle, "ManagedStore", lambda directory: rig.store)
-    monkeypatch.setattr(lifecycle, "ClaudeClient", lambda executable: rig.claude)
+    monkeypatch.setattr(commands.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(commands, "claude_home", lambda: rig.home)
+    monkeypatch.setattr(commands, "ManagedStore", lambda directory: rig.store)
+    monkeypatch.setattr(commands, "ClaudeClient", lambda executable: rig.claude)
     monkeypatch.delenv("AGENTVIEW_ASK_PERMISSIONS", raising=False)
     return rig
 
@@ -1065,7 +1065,7 @@ def test_a_task_file_arrives_byte_for_byte(
     path.write_bytes(data)
     stdin(monkeypatch, data)
     given = str(path) if source == "file" else "-"
-    assert lifecycle.main("spawn", spawn_args(cli_rig, "--task-file", given)) == 0
+    assert commands.main("spawn", spawn_args(cli_rig, "--task-file", given)) == 0
     launch = next(c for c in cli_rig.fake.calls if c[1] == "--bg")
     assert launch[-1].encode() == data
 
@@ -1081,7 +1081,7 @@ def test_a_bad_task_file_is_refused_before_anything(
     path = cli_rig.repo.parent / "task.md"
     if data is not None:
         path.write_bytes(data)
-    code = lifecycle.main("spawn", spawn_args(cli_rig, "--task-file", str(path), "--json"))
+    code = commands.main("spawn", spawn_args(cli_rig, "--task-file", str(path), "--json"))
     error = json.loads(capsys.readouterr().out)["error"]
     assert code == EXIT_INVALID and error["code"] == "invalid_task" and said in error["message"]
     assert cli_rig.fake.calls == [] and cli_rig.branches() == ["main"]
@@ -1089,7 +1089,7 @@ def test_a_bad_task_file_is_refused_before_anything(
 
 @pytest.mark.parametrize("task", [[], ["--task", "x", "--task-file", "y"]])
 def test_spawn_takes_exactly_one_kind_of_task(cli_rig: Rig, task: list[str]) -> None:
-    assert lifecycle.main("spawn", spawn_args(cli_rig, *task)) == EXIT_INVALID
+    assert commands.main("spawn", spawn_args(cli_rig, *task)) == EXIT_INVALID
     assert cli_rig.fake.calls == []
 
 
@@ -1100,16 +1100,16 @@ def test_spawn_and_close_are_remembered_without_the_task(cli_rig: Rig, history_p
     rig = cli_rig
     close = ["api", "--repo", str(rig.repo), "--merged-into", "main"]
     start = git(rig.repo, "rev-parse", "main")
-    lifecycle.main("spawn", spawn_args(rig, "--task", "SECRET plan"))
+    commands.main("spawn", spawn_args(rig, "--task", "SECRET plan"))
     commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
     tip = git(rig.worker, "rev-parse", "HEAD")
-    assert lifecycle.main("close", close) == EXIT_REFUSED
+    assert commands.main("close", close) == EXIT_REFUSED
     git(rig.repo, "merge", "-q", "--no-ff", "--no-edit", "agentview/api")
-    assert lifecycle.main("close", close) == 0
+    assert commands.main("close", close) == 0
     rig.fake.launch_error = "SECRET plan failed"
-    lifecycle.main("spawn", spawn_args(rig, "--task", "SECRET plan"))
-    lifecycle.main("spawn", spawn_args(rig, "--task", "x", name="SECRET plan"))
-    lifecycle.main("spawn", ["api", "--repo", "SECRET plan", "--base", "SECRET", "--task", "x"])
+    commands.main("spawn", spawn_args(rig, "--task", "SECRET plan"))
+    commands.main("spawn", spawn_args(rig, "--task", "x", name="SECRET plan"))
+    commands.main("spawn", ["api", "--repo", "SECRET plan", "--base", "SECRET", "--task", "x"])
 
     assert "SECRET" not in history_path.read_text()
     events, skipped = history.read(history_path)
@@ -1138,8 +1138,8 @@ def test_a_history_that_cannot_be_written_changes_nothing(
         raise error
 
     monkeypatch.setattr(history, "append", fail)
-    assert lifecycle.main("spawn", spawn_args(cli_rig, "--task", "x", "--json")) == 0
+    assert commands.main("spawn", spawn_args(cli_rig, "--task", "x", "--json")) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
     cli_rig.finish_work()
     argv = ["api", "--repo", str(cli_rig.repo), "--merged-into", "main"]
-    assert lifecycle.main("close", argv) == 0 and not cli_rig.worker.exists()
+    assert commands.main("close", argv) == 0 and not cli_rig.worker.exists()

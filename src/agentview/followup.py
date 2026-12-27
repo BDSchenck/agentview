@@ -12,41 +12,38 @@ wait
 
 from __future__ import annotations
 
-import os
-import shutil
-import sys
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from agentview import lifecycle
 from agentview.claude import ClaudeClient, ClaudeError, task_problem
 from agentview.codex import CodexClient, is_running, open_command, remove_run
 from agentview.git_control import GitControl, GitError
-from agentview.history import parse_since
 from agentview.lifecycle import (
     EXIT_FAILED,
-    EXIT_INTERRUPTED,
     EXIT_INVALID,
     EXIT_OK,
     EXIT_REFUSED,
-    EXIT_UNAVAILABLE,
+    QUIT_CODEX,
     CodexSessions,
     LifecycleError,
     Outcome,
+    codex_record,
+    find_claude,
+    find_codex,
+    interrupted,
     read_codex,
+    wrap,
 )
 from agentview.managed import (
     SESSION_ID,
     ManagedAgent,
     ManagedStore,
     RecordError,
-    managed_directory,
     valid_name,
 )
 from agentview.model import AgentStatus
-from agentview.paths import claude_home, exists, sanitize_display
 from agentview.sources.codex import CodexReader
 
 EXIT_NEEDS_USER, EXIT_STILL_WORKING = 5, 6
@@ -82,18 +79,18 @@ def send(
     message: str,
     store: ManagedStore,
     git: GitControl,
-    codex: Callable[[], CodexClient] = lifecycle.find_codex,
+    codex: Callable[[], CodexClient] = find_codex,
     sessions: CodexSessions = read_codex,
 ) -> Outcome:
     outcome = Outcome("send", remaining=["message_send"])
     try:
         _send(outcome, selector, repo, message, store, git, codex, sessions)
     except (ClaudeError, GitError, RecordError) as exc:
-        outcome.error = lifecycle.wrap(exc)
+        outcome.error = wrap(exc)
     except LifecycleError as exc:
         outcome.error = exc
     except KeyboardInterrupt:
-        outcome.error = lifecycle.interrupted()
+        outcome.error = interrupted()
     return outcome
 
 
@@ -139,9 +136,7 @@ def _send(
         session = reader.find(record.session_id, datetime.now(timezone.utc))
         alive = session is not None and session.liveness == "alive"
         if alive and not running and session is not None and session.state != "working":
-            raise refuse(
-                "agent_busy", "its session is open in another Codex process", lifecycle.QUIT_CODEX
-            )
+            raise refuse("agent_busy", "its session is open in another Codex process", QUIT_CODEX)
         if running or alive:
             raise refuse(
                 "agent_busy",
@@ -157,7 +152,7 @@ def _send(
             message,
             permissions="worktree" if run.sandbox else "bypass",
         )
-        record = lifecycle.codex_record(record, started)
+        record = codex_record(record, started)
         store.save(record)
         assert record.session_id is not None
         outcome.agent = record
@@ -165,45 +160,6 @@ def _send(
         outcome.attach_command = " ".join(open_command(record.session_id))
         if run.run_directory is not None:
             remove_run(run.run_directory, client.runs)  # the output of the run before
-
-
-def send_main(argv: list[str]) -> int:
-    parser = lifecycle.Parser(
-        prog="agentview send",
-        allow_abbrev=False,
-        description="Give a Codex agent started by agentview spawn its next message.",
-    )
-    parser.add_argument("name", help="the agent's exact name or full session id")
-    parser.add_argument("--repo", required=True, type=Path, help="the repository")
-    text = parser.add_mutually_exclusive_group(required=True)
-    text.add_argument("--message", help="what to tell it")
-    text.add_argument(
-        "--message-file",
-        metavar="PATH",
-        help="read the message from a UTF-8 file, exactly as written (-: standard input)",
-    )
-    parser.add_argument("--json", action="store_true", help="print one JSON object")
-    as_json = "--json" in argv[: argv.index("--")] if "--" in argv else "--json" in argv
-    outcome = Outcome("send")
-    try:
-        args = parser.parse_args(argv)
-    except LifecycleError as exc:
-        outcome.error = exc
-        lifecycle.report(outcome, as_json)
-        return outcome.exit_code
-    try:
-        message = args.message
-        if args.message_file is not None:
-            message = lifecycle.read_text(args.message_file, "message")
-        store = ManagedStore(managed_directory(claude_home()))
-        outcome = send(args.name, repo=args.repo, message=message, store=store, git=GitControl())
-    except LifecycleError as exc:
-        outcome.error = exc
-    except KeyboardInterrupt:
-        outcome.error = lifecycle.interrupted()
-    lifecycle.remember(outcome, args.name, args.repo)
-    lifecycle.report(outcome, as_json)
-    return outcome.exit_code
 
 
 # --------------------------------------------------------------------------- wait
@@ -266,15 +222,6 @@ def _claude_standing(
     return None
 
 
-def find_claude() -> ClaudeClient:
-    found = shutil.which("claude")
-    if found is None:
-        raise LifecycleError(
-            EXIT_UNAVAILABLE, "claude_unavailable", "The 'claude' command was not found on PATH."
-        )
-    return ClaudeClient(os.path.abspath(found))
-
-
 def wait(
     selector: str,
     *,
@@ -318,47 +265,3 @@ def wait(
         if left <= 0:
             return EXIT_STILL_WORKING, f"{record.name} is still working"
         sleep(min(WAIT_POLL, left))
-
-
-def wait_main(argv: list[str]) -> int:
-    parser = lifecycle.Parser(
-        prog="agentview wait",
-        allow_abbrev=False,
-        description="Wait until an agent started by agentview spawn stops working or needs you. "
-        f"Exit codes: {EXIT_OK} finished, {EXIT_FAILED} failed or stopped, {EXIT_NEEDS_USER} "
-        f"needs you, {EXIT_STILL_WORKING} still working after the timeout.",
-    )
-    parser.add_argument("name", help="the agent's exact name or full session id")
-    parser.add_argument("--repo", required=True, type=Path, help="the repository")
-    parser.add_argument(
-        "--timeout",
-        type=parse_since,
-        default=timedelta(minutes=30),
-        metavar="TIME",
-        help="how long to wait at most, such as 10m or 2h (default: 30m)",
-    )
-    try:
-        args = parser.parse_args(argv)
-        if not exists(args.repo):
-            raise LifecycleError(EXIT_INVALID, "invalid_repo", f"{args.repo} does not exist.")
-        home = claude_home()
-        store = ManagedStore(managed_directory(home))
-        code, said = wait(
-            args.name,
-            repo=args.repo,
-            timeout=args.timeout,
-            store=store,
-            git=GitControl(),
-            home=home,
-        )
-    except (LifecycleError, ClaudeError, GitError, RecordError) as exc:
-        error = exc if isinstance(exc, LifecycleError) else lifecycle.wrap(exc)
-        print(f"agentview wait: {sanitize_display(error.message)}", file=sys.stderr)
-        if error.hint:
-            print(f"  {sanitize_display(error.hint)}", file=sys.stderr)
-        # 1 means that the agent failed, which is not what happened here.
-        return EXIT_UNAVAILABLE if error.exit_code == EXIT_FAILED else error.exit_code
-    except KeyboardInterrupt:
-        return EXIT_INTERRUPTED
-    print(sanitize_display(said), flush=True)
-    return code

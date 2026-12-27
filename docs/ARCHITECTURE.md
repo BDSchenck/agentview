@@ -37,7 +37,10 @@ flowchart LR
 | `cli.py` | Flags, the watch loop (collection on a worker thread, rendering and keys on the main thread, opening a selected agent with `claude attach`), and demo driving. |
 | `keys.py` | Raw keys and SGR mouse clicks for the watch loop (Windows console VT input or POSIX cbreak), with bracketed paste, so where the terminal marks pasted text it is never a command. The mode from before the readout started is read once and is the only one ever restored: on any error entering or leaving, on SIGTERM, around Ctrl+Z, and around a child session. |
 | `manager.py` | The `agentview manager` launcher. |
-| `lifecycle.py` | `agentview spawn` and `close`: argument parsing, the step sequences, refusals and the result/JSON shape. |
+| `commands.py` | The command lines of `spawn`, `send`, `wait` and `close`: arguments, output and history. |
+| `spawn.py`, `close.py` | Their steps, in order. |
+| `lifecycle.py` | What those commands share: their result and its JSON shape, refusals and exit codes. |
+| `occupancy.py` | Who is in a worktree, by every account there is. |
 | `claude.py` | The adapter for `claude --bg`, `claude agents --json --all`, `claude stop` and `claude rm`. |
 | `git_control.py` | Fresh, uncached Git checks and the only Git changes: `worktree add -b`, `worktree remove`, `branch -d`. |
 | `managed.py` | One small record per spawned agent, and the lifecycle lock. |

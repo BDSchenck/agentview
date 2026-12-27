@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from agentview import cli, followup, history, lifecycle, managed
+from agentview import cli, close, commands, followup, history, lifecycle, managed
 from agentview.claude import ClaudeError
 from agentview.codex import CodexClient, is_running, remove_run
 from agentview.demo.world import _remove_tree
@@ -55,7 +55,7 @@ class CodexRig(Rig):
         return super().spawn(name, task, **kw)
 
     def close(self, selector: str = "api", merged_into: str = "main") -> lifecycle.Outcome:
-        return lifecycle.close(
+        return close.close(
             selector,
             repo=self.repo,
             merged_into=merged_into,
@@ -381,7 +381,7 @@ def test_waiting_that_fails_is_not_the_agent_failing(
     def unreadable(*args: object, **kwargs: object) -> None:
         raise ClaudeError(1, "list_failed", "`claude agents` failed")
 
-    monkeypatch.setattr(followup, "wait", unreadable)
+    monkeypatch.setattr(commands, "wait", unreadable)
     assert cli.main(["wait", "api", "--repo", str(rig.repo)]) == EXIT_UNAVAILABLE
     assert "claude agents" in capsys.readouterr().err
 
@@ -468,14 +468,13 @@ def test_the_command_line(
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("CODEX_HOME", str(rig.codex_home))
-    monkeypatch.setattr(lifecycle, "find_codex", lambda: rig.codex)
-    monkeypatch.setattr(lifecycle, "ClaudeClient", lambda executable: rig.claude)
-    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(lifecycle, "runs_directory", lambda: rig.runs)
+    monkeypatch.setattr(commands, "find_codex", lambda: rig.codex)
+    monkeypatch.setattr(commands, "ClaudeClient", lambda executable: rig.claude)
+    monkeypatch.setattr(commands.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(close, "runs_directory", lambda: rig.runs)
     monkeypatch.setattr(followup, "WAIT_POLL", 0.05)
-    for module in (lifecycle, followup):
-        monkeypatch.setattr(module, "managed_directory", lambda home: rig.store.directory)
-        monkeypatch.setattr(module, "claude_home", lambda: rig.home)
+    monkeypatch.setattr(commands, "managed_directory", lambda home: rig.store.directory)
+    monkeypatch.setattr(commands, "claude_home", lambda: rig.home)
     monkeypatch.setattr(
         followup.send, "__kwdefaults__", {"codex": lambda: rig.codex, "sessions": rig.sessions}
     )

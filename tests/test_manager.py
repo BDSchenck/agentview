@@ -168,7 +168,7 @@ def test_ask_permissions_reaches_the_workers_agentmanager_spawns(
 ) -> None:
     """agentview manager --ask-permissions marks agentmanager's environment; every
     `agentview spawn` run from that session inherits it and keeps the prompts too."""
-    from agentview import lifecycle
+    from agentview import commands
 
     marked = manager.manager_environment({"PATH": "x"}, ask_permissions=True)
     assert marked[manager.ASK_PERMISSIONS_ENV] == "1"
@@ -180,15 +180,15 @@ def test_ask_permissions_reaches_the_workers_agentmanager_spawns(
         seen["ask"] = ask_permissions
         raise SystemExit(0)
 
-    monkeypatch.setattr(lifecycle, "spawn", fake_spawn)
-    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(commands, "spawn", fake_spawn)
+    monkeypatch.setattr(commands.shutil, "which", lambda name: f"/usr/bin/{name}")
     argv = ["api", "--repo", ".", "--base", "main", "--task", "x"]
     for env, expected in (({manager.ASK_PERMISSIONS_ENV: "1"}, True), ({}, False)):
         monkeypatch.delenv(manager.ASK_PERMISSIONS_ENV, raising=False)
         for key, value in env.items():
             monkeypatch.setenv(key, value)
         with pytest.raises(SystemExit):
-            lifecycle.main("spawn", argv)
+            commands.main("spawn", argv)
         assert seen["ask"] is expected
 
 
@@ -224,6 +224,7 @@ def test_the_permission_choice_travels_from_the_manager_to_the_worker(
     """The environment manager.launch gives Claude Code decides the worker's command line."""
     from types import SimpleNamespace
 
+    from agentview import commands as command_line
     from agentview import lifecycle
 
     given: dict[str, str] = {}
@@ -254,8 +255,8 @@ def test_the_permission_choice_travels_from_the_manager_to_the_worker(
         commands.append(claude.background_command(name, task, ask_permissions=ask_permissions))
         return lifecycle.Outcome("spawn", error=lifecycle.LifecycleError(1, "x", "x"))
 
-    monkeypatch.setattr(lifecycle, "spawn", spawn)
-    lifecycle.main("spawn", ["api", "--repo", ".", "--base", "main", "--task", "x"])
+    monkeypatch.setattr(command_line, "spawn", spawn)
+    command_line.main("spawn", ["api", "--repo", ".", "--base", "main", "--task", "x"])
     assert ("--dangerously-skip-permissions" in commands[0]) is not ask
 
 

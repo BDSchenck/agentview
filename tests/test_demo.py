@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from agentview.commands import build_parser
 from agentview.demo import DemoWorld
 from agentview.demo import timeline as script
-from agentview.lifecycle import build_parser
 from agentview.model import Snapshot
 
 CHECKPOINTS = (
