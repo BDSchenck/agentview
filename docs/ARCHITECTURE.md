@@ -40,6 +40,7 @@ flowchart LR
 | `commands.py` | The command lines of `spawn`, `send`, `wait` and `close`: arguments, output and history. |
 | `spawn.py`, `close.py` | Their steps, in order. |
 | `lifecycle.py` | What those commands share: their result and its JSON shape, refusals and exit codes. |
+| `errors.py` | The exit codes, and the error that carries one. |
 | `occupancy.py` | Who is in a worktree, by every account there is. |
 | `claude.py` | The adapter for `claude --bg`, `claude agents --json --all`, `claude stop` and `claude rm`. |
 | `git_control.py` | Fresh, uncached Git checks and the only Git changes: `worktree add -b`, `worktree remove`, `branch -d`. |

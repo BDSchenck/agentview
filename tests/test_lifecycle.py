@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from agentview import close, commands, history, lifecycle, spawn
-from agentview.claude import ClaudeClient, ClaudeError
+from agentview import close, commands, history, lifecycle, occupancy, spawn
+from agentview.claude import ClaudeClient
 from agentview.demo.world import _remove_tree
+from agentview.errors import EXIT_FAILED, EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE
 from agentview.git_control import GitControl
-from agentview.lifecycle import EXIT_FAILED, EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE
 from agentview.managed import ManagedStore
 from conftest import commit_file, git, init_repo, write_session
 from fakeclaude import FakeClaude
@@ -543,14 +543,14 @@ def test_rollback_looks_at_the_checkout_last(rig: Rig, monkeypatch: pytest.Monke
     (rig.repo / ".gitignore").write_text("*.log\n")
     git(rig.repo, "add", ".gitignore")
     git(rig.repo, "commit", "-q", "-m", "ignore logs")
-    real = spawn.registry_occupancy
+    real = occupancy.claude_occupancy
 
     def slow(*args):  # type: ignore[no-untyped-def]
         seen = real(*args)
         (rig.worker / "build.log").write_text("late")
         return seen
 
-    monkeypatch.setattr(spawn, "registry_occupancy", slow)
+    monkeypatch.setattr(occupancy, "claude_occupancy", slow)
     rig.fake.launch_error = UNTRUSTED
     assert "were kept" in rig.spawn().error.hint
     assert (rig.worker / "build.log").read_text() == "late"
@@ -916,16 +916,10 @@ def test_close_when_the_process_ends_just_before_the_stop(
         assert not rig.worker.exists()
 
 
-def test_a_failed_stop_of_a_running_job_is_still_a_failure(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_failed_stop_of_a_running_job_is_still_a_failure(rig: Rig) -> None:
     rig.spawn()
     rig.finish_work()
-
-    def stop(job_id: str) -> None:
-        raise ClaudeError(1, "stop_failed", "no")
-
-    monkeypatch.setattr(rig.claude, "stop", stop)
+    rig.fake.stop_fails = True
     out = rig.close()
     assert out.error.code == "stop_failed" and rig.worker.is_dir()
     assert "rm" not in rig.fake.subcommands()
@@ -1018,7 +1012,7 @@ def test_the_command_line_passes_model_and_effort_on(monkeypatch: pytest.MonkeyP
         return lifecycle.Outcome("spawn", error=lifecycle.LifecycleError(1, "x", "x"))
 
     monkeypatch.setattr(commands, "spawn", spawn)
-    monkeypatch.setattr(commands.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
     argv = ["api", "--repo", ".", "--base", "main", "--task", "t"]
     commands.main("spawn", argv)
     commands.main("spawn", [*argv, "--model", "sonnet", "--effort", "low"])
@@ -1040,10 +1034,10 @@ def test_close_only_takes_ask_permissions_on_spawn() -> None:
 @pytest.fixture
 def cli_rig(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
     """The command line wired to the rig's fake claude."""
-    monkeypatch.setattr(commands.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(commands, "claude_home", lambda: rig.home)
     monkeypatch.setattr(commands, "ManagedStore", lambda directory: rig.store)
-    monkeypatch.setattr(commands, "ClaudeClient", lambda executable: rig.claude)
+    monkeypatch.setattr(lifecycle, "ClaudeClient", lambda executable: rig.claude)
     monkeypatch.delenv("AGENTVIEW_ASK_PERMISSIONS", raising=False)
     return rig
 

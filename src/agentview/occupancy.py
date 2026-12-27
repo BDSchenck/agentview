@@ -1,9 +1,10 @@
 """Who is in an agent's worktree, by every account there is: Claude Code's session registry and
-transcripts, its own list of background jobs, and Codex's sessions and their locks."""
+transcripts, its own list of background jobs, and Codex's sessions and their locks. ``close`` asks
+before it removes anything, and ``spawn`` before it takes back a worktree nothing started in."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,11 +36,16 @@ class Occupancy:
     uncertain: str | None  # why this is not the whole truth, or None when everything was read
 
 
-def registry_occupancy(home: Path, record: ManagedAgent) -> Occupancy:
-    """Who is in the worktree, from the registry and transcripts (no Git, no daily totals).
+def occupancy(home: Path, record: ManagedAgent, reader: CodexReader) -> Occupancy:
+    """Who is in the worktree: sessions of Claude Code and of Codex. Whatever cannot be read is
+    reported as ``uncertain``: silence is never taken for absence."""
+    found = claude_occupancy(home, record)
+    others, uncertain = _codex_occupants(record, reader)
+    return replace(found, others=(*found.others, *others), uncertain=found.uncertain or uncertain)
 
-    Whatever cannot be read is reported as ``uncertain``: silence is never taken for absence.
-    """
+
+def claude_occupancy(home: Path, record: ManagedAgent) -> Occupancy:
+    """Claude Code's part of :func:`occupancy`, from its registry and transcripts."""
     folders, complete = TranscriptReader(home).project_folders()
     records, notices = SessionReader(home).read_all()
     doubts = [n for n in notices if n.startswith("skipped")]
@@ -52,16 +58,15 @@ def registry_occupancy(home: Path, record: ManagedAgent) -> Occupancy:
     for session in live:
         processes.setdefault(session.session_id, set()).add(session.pid)
     for session in live:
+        name = session.name or session.session_id[:8]
         if len(processes[session.session_id]) > 1:
             # They write one transcript, so it cannot say where each of them is.
-            name = session.name or session.session_id[:8]
             doubts.append(f"{name} runs in more than one process")
         if session.session_id == record.session_id:
             registered = True
             if status in (None, "idle"):  # two processes with one id: the busier one counts
                 status = session_status(session)
             continue
-        name = session.name or session.session_id[:8]
         parents, children, complete = session_evidence(folders, session.session_id)
         if not complete:
             doubts.append(f"{name}'s files could not all be examined")
@@ -95,7 +100,7 @@ def registry_occupancy(home: Path, record: ManagedAgent) -> Occupancy:
     )
 
 
-def codex_occupants(record: ManagedAgent, reader: CodexReader) -> tuple[list[str], str | None]:
+def _codex_occupants(record: ManagedAgent, reader: CodexReader) -> tuple[list[str], str | None]:
     """The other Codex sessions running in the worktree, and why there may be more, if so."""
     others, uncertain = [], None
     for session in reader.occupants(datetime.now(timezone.utc)):

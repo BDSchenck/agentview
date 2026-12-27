@@ -18,7 +18,7 @@ from agentview import cli, close, commands, followup, history, lifecycle, manage
 from agentview.claude import ClaudeError
 from agentview.codex import CodexClient, is_running, remove_run
 from agentview.demo.world import _remove_tree
-from agentview.lifecycle import EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE
+from agentview.errors import EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE
 from agentview.managed import ManagedStore, RecordError, codex_names
 from agentview.sources.codex import CodexReader, Occupant
 from conftest import commit_file, git, write_session
@@ -469,8 +469,8 @@ def test_the_command_line(
 ) -> None:
     monkeypatch.setenv("CODEX_HOME", str(rig.codex_home))
     monkeypatch.setattr(commands, "find_codex", lambda: rig.codex)
-    monkeypatch.setattr(commands, "ClaudeClient", lambda executable: rig.claude)
-    monkeypatch.setattr(commands.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(lifecycle, "ClaudeClient", lambda executable: rig.claude)
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(close, "runs_directory", lambda: rig.runs)
     monkeypatch.setattr(followup, "WAIT_POLL", 0.05)
     monkeypatch.setattr(commands, "managed_directory", lambda home: rig.store.directory)

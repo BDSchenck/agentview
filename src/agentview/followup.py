@@ -14,61 +14,34 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 
 from agentview.claude import ClaudeClient, ClaudeError, task_problem
-from agentview.codex import CodexClient, is_running, open_command, remove_run
-from agentview.git_control import GitControl, GitError
+from agentview.codex import QUIT_FIRST, CodexClient, latest_run, open_command, remove_run, with_run
+from agentview.errors import EXIT_FAILED, EXIT_NEEDS_USER, EXIT_OK, EXIT_STILL_WORKING
+from agentview.git_control import GitControl
 from agentview.lifecycle import (
-    EXIT_FAILED,
-    EXIT_INVALID,
-    EXIT_OK,
-    EXIT_REFUSED,
-    QUIT_CODEX,
     CodexSessions,
     LifecycleError,
     Outcome,
-    codex_record,
+    check_selector,
     find_claude,
     find_codex,
-    interrupted,
+    find_record,
+    invalid,
     read_codex,
-    wrap,
+    refuse,
 )
-from agentview.managed import (
-    ManagedAgent,
-    ManagedStore,
-    RecordError,
-    valid_name,
-)
+from agentview.managed import ManagedAgent, ManagedStore
 from agentview.model import AgentStatus
 from agentview.snapshot import job_outcome, session_status
 from agentview.sources.codex import CodexReader
 from agentview.sources.jobs import job_state
-from agentview.sources.sessions import UUID, SessionReader
+from agentview.sources.sessions import SessionReader
 
-EXIT_NEEDS_USER, EXIT_STILL_WORKING = 5, 6
 WAIT_POLL = 3.0
 MAX_FAILURES = 5  # in a row, of `claude agents`, before wait gives up
-
-
-def _find(store: ManagedStore, selector: str, common_dir: Path) -> ManagedAgent:
-    record = store.resolve(selector, common_dir=common_dir)
-    if record is None:
-        raise LifecycleError(
-            EXIT_REFUSED,
-            "not_managed",
-            f"No agent started by agentview spawn matches {selector!r} in this repository.",
-        )
-    return record
-
-
-def _check_selector(selector: str) -> None:
-    if not (valid_name(selector) or UUID.fullmatch(selector)):
-        raise LifecycleError(
-            EXIT_INVALID, "invalid_selector", "Give an agent's exact name or full session id."
-        )
 
 
 # --------------------------------------------------------------------------- send
@@ -85,95 +58,117 @@ def send(
     sessions: CodexSessions = read_codex,
 ) -> Outcome:
     outcome = Outcome("send", remaining=["message_send"])
-    try:
-        _send(outcome, selector, repo, message, store, git, codex, sessions)
-    except (ClaudeError, GitError, RecordError) as exc:
-        outcome.error = wrap(exc)
-    except LifecycleError as exc:
-        outcome.error = exc
-    except KeyboardInterrupt:
-        outcome.error = interrupted()
+    with outcome.catching():
+        check_selector(selector)
+        if problem := task_problem(message):
+            problem = problem.replace("the task", "the message")
+            raise invalid("invalid_message", f"Invalid message: {problem}.")
+        repository = git.repository(repo.absolute())
+        outcome.repo = repository.main
+        with store.lock():
+            record = outcome.agent = find_record(store, selector, repository.common_dir)
+            _check_can_continue(record, repository.main, git, sessions)
+            assert record.codex is not None and record.session_id is not None
+            client = codex()
+            run = client.resume(
+                record.session_id,
+                record.worktree,
+                message,
+                permissions="worktree" if record.codex.sandbox else "bypass",
+            )
+            outcome.agent = with_run(record, run)
+            store.save(outcome.agent)
+            outcome.done("message_sent", "message_send")
+            outcome.attach_command = " ".join(open_command(run.thread_id))
+            if record.codex.run_directory is not None:  # the output of the run before
+                remove_run(record.codex.run_directory, client.runs)
     return outcome
 
 
-def _send(
-    outcome: Outcome,
-    selector: str,
-    repo_arg: Path,
-    message: str,
-    store: ManagedStore,
-    git: GitControl,
-    codex: Callable[[], CodexClient],
-    sessions: CodexSessions,
+def _check_can_continue(
+    record: ManagedAgent, main: Path, git: GitControl, sessions: CodexSessions
 ) -> None:
-    _check_selector(selector)
-    if problem := task_problem(message):
-        problem = problem.replace("the task", "the message")
-        raise LifecycleError(EXIT_INVALID, "invalid_message", f"Invalid message: {problem}.")
-    repository = git.repository(repo_arg.absolute())
-    outcome.repo = repository.main
+    """It is a Codex agent, still has its worktree, and nothing has its session."""
 
-    def refuse(code: str, why: str, hint: str | None = None) -> LifecycleError:
-        return LifecycleError(
-            EXIT_REFUSED, code, f"Refusing to message {record.name}: {why}.", hint
-        )
+    def refusing(code: str, why: str, hint: str | None = None) -> LifecycleError:
+        return refuse(code, f"Refusing to message {record.name}: {why}.", hint)
 
-    with store.lock():
-        record = _find(store, selector, repository.common_dir)
-        outcome.agent = record
-        run = record.codex
-        if run is None:
-            raise refuse(
-                "not_a_codex_agent",
-                "it is a Claude Code agent",
-                "Use Claude Code's own SendMessage tool, or open the agent: "
-                f"claude attach {record.job_id or record.name}",
-            )
-        if record.session_id is None:
-            raise refuse("never_started", "its Codex session was never confirmed to have started")
-        if git.find_worktree(repository.main, record.worktree) is None:
-            raise refuse("unsafe_worktree", f"its worktree {record.worktree} is gone")
-        running = is_running(run.pid, run.process_start)
-        reader = sessions()
-        session = reader.find(record.session_id, datetime.now(timezone.utc))
-        alive = session is not None and session.liveness == "alive"
-        if alive and not running and session is not None and session.state != "working":
-            raise refuse("agent_busy", "its session is open in another Codex process", QUIT_CODEX)
-        if running or alive:
-            raise refuse(
-                "agent_busy",
-                "Codex is still running and takes no messages until it has finished",
-                f"Wait for it: agentview wait {record.name} --repo {record.repo}",
-            )
-        if session is None or session.liveness != "dead":
-            raise refuse("agent_state_unknown", "it cannot be told whether Codex has finished")
-        client = codex()
-        started = client.resume(
-            record.session_id,
-            record.worktree,
-            message,
-            permissions="worktree" if run.sandbox else "bypass",
+    if record.codex is None:
+        raise refusing(
+            "not_a_codex_agent",
+            "it is a Claude Code agent",
+            "Use Claude Code's own SendMessage tool, or open the agent: "
+            f"claude attach {record.job_id or record.name}",
         )
-        record = codex_record(record, started)
-        store.save(record)
-        assert record.session_id is not None
-        outcome.agent = record
-        outcome.done("message_sent", "message_send")
-        outcome.attach_command = " ".join(open_command(record.session_id))
-        if run.run_directory is not None:
-            remove_run(run.run_directory, client.runs)  # the output of the run before
+    if record.session_id is None:
+        raise refusing("never_started", "its Codex session was never confirmed to have started")
+    if git.find_worktree(main, record.worktree) is None:
+        raise refusing("unsafe_worktree", f"its worktree {record.worktree} is gone")
+    running, session = latest_run(record, sessions())
+    alive = session is not None and session.liveness == "alive"
+    if alive and not running and session is not None and session.state != "working":
+        raise refusing("agent_busy", "its session is open in another Codex process", QUIT_FIRST)
+    if running or alive:
+        raise refusing(
+            "agent_busy",
+            "Codex is still running and takes no messages until it has finished",
+            f"Wait for it: agentview wait {record.name} --repo {record.repo}",
+        )
+    if session is None or session.liveness != "dead":
+        raise refusing("agent_state_unknown", "it cannot be told whether Codex has finished")
 
 
 # --------------------------------------------------------------------------- wait
 
+Standing = tuple[int, str]  # the exit code, and what to say after the agent's name
 
-def _codex_standing(record: ManagedAgent, reader: CodexReader) -> tuple[int, str] | None:
+
+def wait(
+    selector: str,
+    *,
+    repo: Path,
+    timeout: timedelta,
+    store: ManagedStore,
+    git: GitControl,
+    home: Path,
+    claude: Callable[[], ClaudeClient] = find_claude,
+    sessions: CodexSessions = read_codex,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[int, str]:
+    """The exit code and what to say. Raises when the agent cannot be found or watched."""
+    check_selector(selector)
+    common_dir = git.repository(repo.absolute()).common_dir
+    deadline = monotonic() + timeout.total_seconds()
+    reader = sessions()
+    failures = 0
+    while True:
+        record = find_record(store, selector, common_dir)  # again: send and close change it
+        if record.session_id is None:
+            raise refuse("never_started", f"{record.name} was never confirmed to have started.")
+        try:
+            standing = (
+                _codex_standing(record, reader)
+                if record.codex is not None
+                else _claude_standing(record, home, claude)
+            )
+            failures = 0
+        except ClaudeError:
+            failures += 1
+            if failures >= MAX_FAILURES:
+                raise
+            standing = None
+        if standing is not None:
+            return standing[0], f"{record.name} {standing[1]}"
+        left = deadline - monotonic()
+        if left <= 0:
+            return EXIT_STILL_WORKING, f"{record.name} is still working"
+        sleep(min(WAIT_POLL, left))
+
+
+def _codex_standing(record: ManagedAgent, reader: CodexReader) -> Standing | None:
     """How a Codex agent's work ended, or ``None`` while it is running."""
-    run = record.codex
-    assert run is not None and record.session_id is not None
-    # The process first: once it is gone, the session's file is complete.
-    running = is_running(run.pid, run.process_start)
-    session = reader.find(record.session_id, datetime.now(timezone.utc))
+    running, session = latest_run(record, reader)
     if running or (session is not None and session.state == "working"):
         return None
     if session is None or session.state == "unknown":
@@ -187,7 +182,7 @@ def _codex_standing(record: ManagedAgent, reader: CodexReader) -> tuple[int, str
 
 def _claude_standing(
     record: ManagedAgent, home: Path, claude: Callable[[], ClaudeClient]
-) -> tuple[int, str] | None:
+) -> Standing | None:
     """The same for a Claude Code agent, which can also be waiting for the user. The registry is
     fresher; Claude Code's list, which takes longer to ask for, says how the work ended."""
     records, _ = SessionReader(home).read_all()
@@ -218,48 +213,3 @@ def _claude_standing(
     if outcome == "working" and not job.running and not live:
         return EXIT_FAILED, "is no longer running, though its work had not ended"
     return None
-
-
-def wait(
-    selector: str,
-    *,
-    repo: Path,
-    timeout: timedelta,
-    store: ManagedStore,
-    git: GitControl,
-    home: Path,
-    claude: Callable[[], ClaudeClient] = find_claude,
-    sessions: CodexSessions = read_codex,
-    monotonic: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
-) -> tuple[int, str]:
-    """The exit code and what to say. Raises when the agent cannot be found or watched."""
-    _check_selector(selector)
-    common_dir = git.repository(repo.absolute()).common_dir
-    deadline = monotonic() + timeout.total_seconds()
-    reader = sessions()
-    failures = 0
-    while True:
-        record = _find(store, selector, common_dir)  # again: send and close change it
-        if record.session_id is None:
-            raise LifecycleError(
-                EXIT_REFUSED, "never_started", f"{record.name} was never confirmed to have started."
-            )
-        try:
-            standing = (
-                _codex_standing(record, reader)
-                if record.codex is not None
-                else _claude_standing(record, home, claude)
-            )
-            failures = 0
-        except ClaudeError:
-            failures += 1
-            if failures >= MAX_FAILURES:
-                raise
-            standing = None
-        if standing is not None:
-            return standing[0], f"{record.name} {standing[1]}"
-        left = deadline - monotonic()
-        if left <= 0:
-            return EXIT_STILL_WORKING, f"{record.name} is still working"
-        sleep(min(WAIT_POLL, left))

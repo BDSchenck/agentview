@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agentview.errors import EXIT_FAILED, EXIT_INVALID, EXIT_REFUSED, EXIT_UNAVAILABLE, CommandError
 from agentview.paths import exists, normalize_path
 from agentview.sources.git import git_environment
 
@@ -26,15 +27,8 @@ _IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
 Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
 
 
-class GitError(Exception):
+class GitError(CommandError):
     """A Git check refused (exit 4), was invalid (2) or could not run (1, 3)."""
-
-    def __init__(self, exit_code: int, code: str, message: str, hint: str | None = None) -> None:
-        super().__init__(message)
-        self.exit_code = exit_code
-        self.code = code
-        self.message = message
-        self.hint = hint
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,16 +75,22 @@ class GitControl:
                 check=False,
             )
         except (FileNotFoundError, PermissionError) as exc:  # EACCES: unreadable PATH folder
-            raise GitError(3, "git_unavailable", "the 'git' command was not found") from exc
+            raise GitError(
+                EXIT_UNAVAILABLE, "git_unavailable", "the 'git' command was not found"
+            ) from exc
         except subprocess.TimeoutExpired as exc:
-            raise GitError(1, "git_query_failed", f"`git {args[0]}` timed out") from exc
+            raise GitError(EXIT_FAILED, "git_query_failed", f"`git {args[0]}` timed out") from exc
         except OSError as exc:
-            raise GitError(1, "git_query_failed", f"could not run `git {args[0]}`") from exc
+            raise GitError(
+                EXIT_FAILED, "git_query_failed", f"could not run `git {args[0]}`"
+            ) from exc
 
     def _out(self, cwd: Path, *args: str) -> str:
         result = self._run(cwd, *args)
         if result.returncode != 0:
-            raise GitError(1, "git_query_failed", f"`git {' '.join(args[:2])}` failed in {cwd}")
+            raise GitError(
+                EXIT_FAILED, "git_query_failed", f"`git {' '.join(args[:2])}` failed in {cwd}"
+            )
         return str(result.stdout.decode("utf-8", errors="replace")).strip()
 
     # ---------------------------------------------------------------- queries
@@ -98,23 +98,23 @@ class GitControl:
     def repository(self, path: Path) -> Repository:
         """The repository containing ``path``, by its main checkout and common directory."""
         if not exists(path):
-            raise GitError(2, "invalid_repo", f"{path} does not exist")
+            raise GitError(EXIT_INVALID, "invalid_repo", f"{path} does not exist")
         result = self._run(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
         if result.returncode != 0:
-            raise GitError(2, "invalid_repo", f"{path} is not inside a Git repository")
+            raise GitError(EXIT_INVALID, "invalid_repo", f"{path} is not inside a Git repository")
         common = Path(os.fsdecode(result.stdout).strip())
         if self._out(path, "rev-parse", "--is-bare-repository") == "true":
-            raise GitError(4, "unsafe_main", f"{path} is a bare repository")
+            raise GitError(EXIT_REFUSED, "unsafe_main", f"{path} is a bare repository")
         listing = self.worktrees(path)
         if not listing:
-            raise GitError(1, "git_query_failed", "`git worktree list` returned nothing")
+            raise GitError(EXIT_FAILED, "git_query_failed", "`git worktree list` returned nothing")
         return Repository(main=listing[0].path, common_dir=common)
 
     def worktrees(self, cwd: Path) -> tuple[LinkedWorktree, ...]:
         """``git worktree list --porcelain -z``, main checkout first."""
         result = self._run(cwd, "worktree", "list", "--porcelain", "-z")
         if result.returncode != 0:
-            raise GitError(1, "git_query_failed", "`git worktree list` failed")
+            raise GitError(EXIT_FAILED, "git_query_failed", "`git worktree list` failed")
         entries: list[LinkedWorktree] = []
         record: dict[str, str] = {}
         for token in [*os.fsdecode(result.stdout).split("\0"), ""]:
@@ -148,7 +148,7 @@ class GitControl:
             return str(result.stdout.decode("ascii", errors="replace").strip())
         if result.returncode == 1:
             return None
-        raise GitError(1, "git_query_failed", f"could not read branch {branch}")
+        raise GitError(EXIT_FAILED, "git_query_failed", f"could not read branch {branch}")
 
     def current_branch(self, cwd: Path) -> str | None:
         result = self._run(cwd, "symbolic-ref", "-q", "HEAD")
@@ -157,7 +157,7 @@ class GitControl:
             return str(ref.removeprefix("refs/heads/"))
         if result.returncode == 1:
             return None  # detached
-        raise GitError(1, "git_query_failed", f"could not read HEAD in {cwd}")
+        raise GitError(EXIT_FAILED, "git_query_failed", f"could not read HEAD in {cwd}")
 
     def head(self, cwd: Path) -> str:
         return self._out(cwd, "rev-parse", "--verify", "HEAD^{commit}")
@@ -181,7 +181,7 @@ class GitControl:
             "--ignore-submodules=none",
         )
         if out.returncode != 0:
-            raise GitError(1, "git_query_failed", f"`git status` failed in {cwd}")
+            raise GitError(EXIT_FAILED, "git_query_failed", f"`git status` failed in {cwd}")
         return not out.stdout.strip(b"\0")
 
     def ignored_files(self, cwd: Path, *, skip: Sequence[str] = ()) -> list[str]:
@@ -202,14 +202,14 @@ class GitControl:
             *excludes,
         )
         if out.returncode != 0:
-            raise GitError(1, "git_query_failed", f"`git ls-files` failed in {cwd}")
+            raise GitError(EXIT_FAILED, "git_query_failed", f"`git ls-files` failed in {cwd}")
         return [p for p in os.fsdecode(out.stdout).split("\0") if p]
 
     def hidden_changes(self, cwd: Path) -> bool:
         """Files marked assume-unchanged or skip-worktree, whose edits ``git status`` hides."""
         out = self._run(cwd, "ls-files", "-v", "-z")
         if out.returncode != 0:
-            raise GitError(1, "git_query_failed", f"`git ls-files -v` failed in {cwd}")
+            raise GitError(EXIT_FAILED, "git_query_failed", f"`git ls-files -v` failed in {cwd}")
         tags = [entry[:1] for entry in os.fsdecode(out.stdout).split("\0") if entry]
         return any(tag.islower() or tag == "S" for tag in tags)
 
@@ -217,7 +217,9 @@ class GitControl:
         """Checked-out submodules, which ``git worktree remove`` refuses to remove."""
         out = self._run(cwd, "ls-files", "--stage", "-z")
         if out.returncode != 0:
-            raise GitError(1, "git_query_failed", f"`git ls-files --stage` failed in {cwd}")
+            raise GitError(
+                EXIT_FAILED, "git_query_failed", f"`git ls-files --stage` failed in {cwd}"
+            )
         for entry in os.fsdecode(out.stdout).split("\0"):
             meta, _, path = entry.partition("\t")
             if meta.startswith("160000 ") and any((cwd / path).glob("*")):
@@ -228,7 +230,7 @@ class GitControl:
         result = self._run(cwd, "merge-base", "--is-ancestor", commit, of)
         if result.returncode in (0, 1):
             return bool(result.returncode == 0)
-        raise GitError(1, "git_query_failed", "`git merge-base --is-ancestor` failed")
+        raise GitError(EXIT_FAILED, "git_query_failed", "`git merge-base --is-ancestor` failed")
 
     def find_worktree(self, cwd: Path, path: Path) -> LinkedWorktree | None:
         wanted = normalize_path(path)
@@ -239,7 +241,7 @@ class GitControl:
     def _change(self, cwd: Path, args: Sequence[str], code: str, message: str) -> None:
         result = self._run(cwd, *args, timeout=CHANGE_TIMEOUT)
         if result.returncode != 0:
-            raise GitError(1, code, message)
+            raise GitError(EXIT_FAILED, code, message)
 
     def create_worktree(self, main: Path, *, path: Path, branch: str, base_oid: str) -> None:
         self._change(

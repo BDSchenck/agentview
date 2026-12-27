@@ -26,16 +26,20 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from agentview.claude import ClaudeError, claude_environment, model_problem, task_problem
+from agentview.errors import EXIT_FAILED, EXIT_INVALID, EXIT_UNAVAILABLE
+from agentview.managed import CodexProcess, ManagedAgent
 from agentview.paths import codex_home, exists, normalize_path
 from agentview.sources.codex import (
     NOT_SIGNED_IN,
     USAGE_LIMIT,
+    CodexReader,
+    CodexSession,
     WriterLocks,
     failure_reason,
 )
@@ -61,6 +65,7 @@ SETTLE = 3.0  # then, how long to watch for a turn that fails at once (a usage l
 STOP_TIMEOUT = 15.0
 GIT_TIMEOUT = 10.0
 POLL_INTERVAL = 0.05
+QUIT_FIRST = "Quit that Codex session first; Codex can take a minute to let go of it."
 MAX_OUTPUT_BYTES = 1024 * 1024
 # Files of the main repository that a commit in a linked worktree does not touch. The first three
 # can hold commands that Git runs, the others are the main checkout's own.
@@ -70,7 +75,7 @@ Permissions = Literal["worktree", "bypass"]
 
 
 class CodexError(ClaudeError):
-    """A Codex command failed or could not be confirmed. The message is safe to show."""
+    """A Codex command failed or could not be confirmed."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +204,21 @@ def is_running(pid: int | None, started: str | None) -> bool:
     return pid is not None and process_start(pid) == (started, False)
 
 
+def latest_run(record: ManagedAgent, reader: CodexReader) -> tuple[bool, CodexSession | None]:
+    """Whether a Codex agent's latest run goes on, and its session as it stands now. The run is
+    looked at first: once it has ended, the session's file is complete."""
+    assert record.codex is not None and record.session_id is not None
+    running = is_running(record.codex.pid, record.codex.process_start)
+    return running, reader.find(record.session_id, datetime.now(timezone.utc))
+
+
+def with_run(record: ManagedAgent, run: CodexRun) -> ManagedAgent:
+    """The record of a Codex agent whose latest run is ``run``."""
+    assert record.codex is not None
+    process = CodexProcess(record.codex.sandbox, run.pid, run.process_start, run.directory)
+    return replace(record, session_id=run.thread_id, codex=process)
+
+
 # --------------------------------------------------------------------------- running Codex
 
 
@@ -293,10 +313,10 @@ class CodexClient:
     ) -> CodexRun:
         """Give an idle session its next message. The permissions are applied afresh."""
         if not UUID.fullmatch(thread_id):
-            raise CodexError(2, "invalid_session", "that is not a Codex session id")
+            raise CodexError(EXIT_INVALID, "invalid_session", "that is not a Codex session id")
         if WriterLocks(codex_home(self.env)).state(thread_id)[0] == "alive":
             raise CodexError(
-                3,
+                EXIT_UNAVAILABLE,
                 "agent_busy",
                 "that Codex session is still running and cannot take a message.",
                 "Wait until it has finished, or stop it first.",
@@ -339,7 +359,7 @@ class CodexClient:
             effort_problem(effort) if effort is not None else None,
         ):
             if problem:
-                raise CodexError(2, "invalid_argument", problem)
+                raise CodexError(EXIT_INVALID, "invalid_argument", problem)
         git_dir, common_dir = self._git_folders(worktree)
         directory = self._run_directory()
         # Until there is a process, nothing refers to the files by a session or pid.
@@ -366,7 +386,9 @@ class CodexClient:
             raise
         if thread_id is not None and found != thread_id:
             self._abandon(process)
-            raise CodexError(1, "launch_unconfirmed", "Codex resumed another session; stopped it.")
+            raise CodexError(
+                EXIT_FAILED, "launch_unconfirmed", "Codex resumed another session; stopped it."
+            )
         process.returncode = process.returncode or 0  # detached on purpose: do not warn about it
         return CodexRun(found, process.pid, seen[0] if seen else None, directory)
 
@@ -382,7 +404,7 @@ class CodexClient:
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise CodexError(1, "git_failed", f"could not run git in {worktree}") from exc
+            raise CodexError(EXIT_FAILED, "git_failed", f"could not run git in {worktree}") from exc
         lines = os.fsdecode(result.stdout).splitlines()
         if result.returncode == 0 and len(lines) == 3:
             top, git_dir = Path(lines[0]), Path(lines[1])
@@ -390,7 +412,7 @@ class CodexClient:
             if normalize_path(top) == normalize_path(worktree) and git_dir != common_dir:
                 if normalize_path(git_dir.parent) == normalize_path(common_dir / "worktrees"):
                     return git_dir, common_dir
-        raise CodexError(2, "not_a_worktree", f"{worktree} is not a linked Git worktree")
+        raise CodexError(EXIT_INVALID, "not_a_worktree", f"{worktree} is not a linked Git worktree")
 
     def _run_directory(self) -> Path:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-")
@@ -398,7 +420,9 @@ class CodexClient:
             self.runs.mkdir(parents=True, exist_ok=True, mode=0o700)
             return Path(tempfile.mkdtemp(prefix=stamp, dir=self.runs))  # mode 0700
         except OSError as exc:
-            raise CodexError(1, "no_run_directory", f"could not write to {self.runs}") from exc
+            raise CodexError(
+                EXIT_FAILED, "no_run_directory", f"could not write to {self.runs}"
+            ) from exc
 
     def _spawn(
         self, command: Sequence[str], cwd: Path, env: Mapping[str, str], run: CodexRun
@@ -417,9 +441,11 @@ class CodexClient:
                     start_new_session=True,
                 )
         except FileNotFoundError as exc:
-            raise CodexError(3, "codex_unavailable", "the 'codex' command was not found") from exc
+            raise CodexError(
+                EXIT_UNAVAILABLE, "codex_unavailable", "the 'codex' command was not found"
+            ) from exc
         except OSError as exc:
-            raise CodexError(1, "launch_failed", "could not run `codex exec`") from exc
+            raise CodexError(EXIT_FAILED, "launch_failed", "could not run `codex exec`") from exc
 
     def _wait_started(self, process: subprocess.Popen[bytes], run: CodexRun) -> str:
         """The session's id. Raises when the run fails, or says nothing, in the time allowed."""
@@ -441,7 +467,7 @@ class CodexClient:
             if progress.thread_id is None and now >= deadline:
                 self._abandon(process)
                 raise CodexError(
-                    1,
+                    EXIT_FAILED,
                     "launch_timeout",
                     f"Codex did not start a session within {self._start_timeout:.0f} seconds; "
                     "it was stopped.",
@@ -453,10 +479,12 @@ class CodexClient:
     def _failed(reason: str, run: CodexRun) -> CodexError:
         hint = f"Its output is in {run.directory}."
         if reason == NOT_SIGNED_IN:
-            return CodexError(3, "codex_signed_out", f"{reason}.", "Run `codex login`, then retry.")
+            return CodexError(
+                EXIT_UNAVAILABLE, "codex_signed_out", f"{reason}.", "Run `codex login`, then retry."
+            )
         if reason == USAGE_LIMIT:
-            return CodexError(3, "codex_usage_limit", f"{reason}.", hint)
-        return CodexError(1, "launch_failed", f"`codex exec` failed: {reason}", hint)
+            return CodexError(EXIT_UNAVAILABLE, "codex_usage_limit", f"{reason}.", hint)
+        return CodexError(EXIT_FAILED, "launch_failed", f"`codex exec` failed: {reason}", hint)
 
     @staticmethod
     def _abandon(process: subprocess.Popen[bytes]) -> None:
@@ -468,7 +496,7 @@ class CodexClient:
                 process.wait(STOP_TIMEOUT)
             except subprocess.TimeoutExpired as exc:
                 raise CodexError(
-                    1,
+                    EXIT_FAILED,
                     "launch_unconfirmed",
                     f"Codex did not start properly and process {process.pid} is still running.",
                 ) from exc

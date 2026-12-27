@@ -24,6 +24,7 @@ from pathlib import Path
 
 from agentview.cli import parse_interval
 from agentview.colors import MANAGER_COLOR
+from agentview.errors import EXIT_UNAVAILABLE
 from agentview.model import MANAGER_NAME
 from agentview.paths import (
     batch_file_unsafe,
@@ -34,8 +35,6 @@ from agentview.paths import (
 )
 from agentview.sources.sessions import SESSION_ID, SessionReader
 from agentview.sources.transcripts import TAIL_WINDOWS, iter_tail_records
-
-EXIT_UNAVAILABLE = 3
 
 _POWERSHELL_PLAIN = re.compile(r"[A-Za-z0-9_\-./:\\=]+")
 

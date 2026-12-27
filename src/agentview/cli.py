@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from rich.console import Console, RenderableType
 from rich.live import Live
@@ -42,6 +42,7 @@ from agentview.sources.jobs import JobReader
 if TYPE_CHECKING:
     from agentview.demo import DemoWorld
     from agentview.demo.manager_pane import Conversation
+    from agentview.lifecycle import Command
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -497,14 +498,10 @@ def main(argv: list[str] | None = None) -> int:
         from agentview.manager import main as manager_main
 
         return manager_main(argv[1:])
-    if argv and argv[0] in ("spawn", "close"):
+    if argv and argv[0] in ("spawn", "send", "close"):
         from agentview.commands import main as command_main
 
-        return command_main("spawn" if argv[0] == "spawn" else "close", argv[1:])
-    if argv and argv[0] == "send":
-        from agentview.commands import send_main
-
-        return send_main(argv[1:])
+        return command_main(cast("Command", argv[0]), argv[1:])
     if argv and argv[0] == "wait":
         from agentview.commands import wait_main
 

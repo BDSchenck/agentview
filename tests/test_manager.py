@@ -168,7 +168,7 @@ def test_ask_permissions_reaches_the_workers_agentmanager_spawns(
 ) -> None:
     """agentview manager --ask-permissions marks agentmanager's environment; every
     `agentview spawn` run from that session inherits it and keeps the prompts too."""
-    from agentview import commands
+    from agentview import commands, lifecycle
 
     marked = manager.manager_environment({"PATH": "x"}, ask_permissions=True)
     assert marked[manager.ASK_PERMISSIONS_ENV] == "1"
@@ -181,7 +181,7 @@ def test_ask_permissions_reaches_the_workers_agentmanager_spawns(
         raise SystemExit(0)
 
     monkeypatch.setattr(commands, "spawn", fake_spawn)
-    monkeypatch.setattr(commands.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
     argv = ["api", "--repo", ".", "--base", "main", "--task", "x"]
     for env, expected in (({manager.ASK_PERMISSIONS_ENV: "1"}, True), ({}, False)):
         monkeypatch.delenv(manager.ASK_PERMISSIONS_ENV, raising=False)

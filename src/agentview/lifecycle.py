@@ -1,38 +1,54 @@
-"""What ``agentview spawn``, ``send``, ``wait`` and ``close`` share: their result, their refusals
-and exit codes, and how they find an agent's CLI."""
+"""What ``agentview spawn``, ``send``, ``wait`` and ``close`` share: their result, their refusals,
+and how they find an agent's record and its CLI."""
 
 from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from agentview import codex as codex_cli
-from agentview.claude import ClaudeClient, ClaudeError
+from agentview.claude import ClaudeClient
 from agentview.codex import CodexClient
-from agentview.git_control import GitControl, GitError
-from agentview.managed import CodexProcess, ManagedAgent, RecordError
+from agentview.errors import (
+    EXIT_FAILED,
+    EXIT_INTERRUPTED,
+    EXIT_INVALID,
+    EXIT_OK,
+    EXIT_REFUSED,
+    EXIT_UNAVAILABLE,
+    CommandError,
+)
+from agentview.git_control import GitControl
+from agentview.managed import CodexProcess, ManagedAgent, ManagedStore, RecordError, valid_name
 from agentview.paths import codex_home, sanitize_display
 from agentview.sources.codex import CodexReader
+from agentview.sources.sessions import UUID
 
 Command = Literal["spawn", "send", "close"]
 CodexSessions = Callable[[], CodexReader]  # a fresh reader for every check
 SCHEMA_VERSION = 1
-EXIT_OK, EXIT_FAILED, EXIT_INVALID, EXIT_UNAVAILABLE, EXIT_REFUSED = 0, 1, 2, 3, 4
-EXIT_INTERRUPTED = 130
-QUIT_CODEX = "Quit that Codex session first; Codex can take a minute to let go of it."
 
 
-class LifecycleError(Exception):
-    def __init__(self, exit_code: int, code: str, message: str, hint: str | None = None) -> None:
-        super().__init__(message)
-        self.exit_code = exit_code
-        self.code = code
-        self.message = message
-        self.hint = hint
+class LifecycleError(CommandError):
+    """One of agentview's own checks said no, as opposed to a ``git`` or ``claude`` that failed."""
+
+
+def invalid(code: str, message: str) -> LifecycleError:
+    return LifecycleError(EXIT_INVALID, code, message)
+
+
+def refuse(code: str, message: str, hint: str | None = None) -> LifecycleError:
+    return LifecycleError(EXIT_REFUSED, code, message, hint)
+
+
+def record_error(exc: RecordError) -> LifecycleError:
+    if "lock" in str(exc):
+        return refuse("lifecycle_locked", str(exc))
+    return LifecycleError(EXIT_FAILED, "record_failed", str(exc))
 
 
 @dataclass
@@ -49,49 +65,67 @@ class Outcome:
     # For the history only: the main checkout, and the commit started from or merged.
     repo: Path | None = None
     commit: str | None = None
-    error: LifecycleError | None = None
+    error: CommandError | None = None
 
     @property
     def exit_code(self) -> int:
         return self.error.exit_code if self.error else EXIT_OK
 
-    def done(self, step: str, remaining: str | None = None) -> None:
+    @contextmanager
+    def catching(self) -> Iterator[None]:
+        """Keep the reason why the work inside stopped, instead of raising it."""
+        try:
+            yield
+        except CommandError as exc:
+            self.error = exc
+        except RecordError as exc:
+            self.error = record_error(exc)
+        except KeyboardInterrupt:
+            self.error = LifecycleError(
+                EXIT_INTERRUPTED,
+                "interrupted",
+                "Interrupted. Check the reported resources before retrying.",
+            )
+
+    def done(self, step: str, remaining: str) -> None:
         self.completed.append(step)
         if remaining in self.remaining:
             self.remaining.remove(remaining)
 
     def to_json(self) -> dict[str, object]:
-        agent = self.agent
+        agent, error = self.agent, self.error
         requested = {"model": self.model, "effort": self.effort}
         return {
             "schema_version": SCHEMA_VERSION,
             "command": self.command,
-            "ok": self.error is None,
-            "agent": None
-            if agent is None
-            else {
-                "provider": agent.provider,
-                "session_id": agent.session_id,
-                "job_id": agent.job_id,
-                "name": agent.name,
-                "repo": agent.repo.as_posix(),
-                "worktree": agent.worktree.as_posix(),
-                "branch": agent.branch,
-                "base": agent.base,
-                **(_codex_json(agent.codex) if agent.codex else {}),
-            },
+            "ok": error is None,
+            "agent": _agent_json(agent) if agent else None,
             "completed": list(self.completed),
             "remaining": list(self.remaining),
             "attach_command": self.attach_command,
             **{key: value for key, value in requested.items() if value is not None},
-            "error": None
-            if self.error is None
-            else {
-                "code": self.error.code,
-                "message": sanitize_display(self.error.message),
-                "hint": sanitize_display(self.error.hint) if self.error.hint else None,
-            },
+            "error": {
+                "code": error.code,
+                "message": sanitize_display(error.message),
+                "hint": sanitize_display(error.hint) if error.hint else None,
+            }
+            if error
+            else None,
         }
+
+
+def _agent_json(agent: ManagedAgent) -> dict[str, object]:
+    return {
+        "provider": agent.provider,
+        "session_id": agent.session_id,
+        "job_id": agent.job_id,
+        "name": agent.name,
+        "repo": agent.repo.as_posix(),
+        "worktree": agent.worktree.as_posix(),
+        "branch": agent.branch,
+        "base": agent.base,
+        **(_codex_json(agent.codex) if agent.codex else {}),
+    }
 
 
 def _codex_json(run: CodexProcess) -> dict[str, object]:
@@ -99,37 +133,26 @@ def _codex_json(run: CodexProcess) -> dict[str, object]:
     return {"sandbox": run.sandbox, "pid": run.pid, "run_directory": directory}
 
 
-def read_codex() -> CodexReader:
-    return CodexReader(codex_home())
+# --------------------------------------------------------------------------- finding things
 
 
-def refuse(code: str, message: str, hint: str | None = None) -> LifecycleError:
-    return LifecycleError(EXIT_REFUSED, code, message, hint)
+def check_selector(selector: str) -> None:
+    if not (valid_name(selector) or UUID.fullmatch(selector)):
+        raise invalid("invalid_selector", "Give an agent's exact name or full session id.")
 
 
-def interrupted() -> LifecycleError:
-    return LifecycleError(
-        EXIT_INTERRUPTED,
-        "interrupted",
-        "Interrupted. Check the reported resources before retrying.",
-    )
-
-
-def wrap(exc: ClaudeError | GitError | RecordError) -> LifecycleError:
-    if isinstance(exc, RecordError):
-        code = "lifecycle_locked" if "lock" in str(exc) else "record_failed"
-        return LifecycleError(EXIT_REFUSED if code == "lifecycle_locked" else 1, code, str(exc))
-    return LifecycleError(exc.exit_code, exc.code, exc.message, exc.hint)
-
-
-def codex_record(record: ManagedAgent, run: codex_cli.CodexRun) -> ManagedAgent:
-    """The record of a Codex agent whose latest run is ``run``."""
-    assert record.codex is not None
-    process = CodexProcess(record.codex.sandbox, run.pid, run.process_start, run.directory)
-    return replace(record, session_id=run.thread_id, codex=process)
+def find_record(store: ManagedStore, selector: str, common_dir: Path) -> ManagedAgent:
+    record = store.resolve(selector, common_dir=common_dir)
+    if record is None:
+        raise refuse(
+            "not_managed",
+            f"No agent started by agentview spawn matches {selector!r} in this repository.",
+        )
+    return record
 
 
 def check_main(git: GitControl, main: Path, base: str, prefix: str) -> None:
+    """The main checkout is on ``base``, with nothing in progress."""
     if git.current_branch(main) != base:
         raise refuse(
             "unsafe_main",
@@ -140,19 +163,22 @@ def check_main(git: GitControl, main: Path, base: str, prefix: str) -> None:
         raise refuse("unsafe_main", f"{prefix}: {main} has a {marker} pending.")
 
 
+def read_codex() -> CodexReader:
+    return CodexReader(codex_home())
+
+
+def find_claude(*, needed_for: str = "", hint: str | None = None) -> ClaudeClient:
+    message = "The 'claude' command was not found on PATH." + needed_for
+    return ClaudeClient(_program("claude", message, hint))
+
+
 def find_codex() -> CodexClient:
-    found = shutil.which("codex")
-    if found is None:
-        raise LifecycleError(
-            EXIT_UNAVAILABLE, "codex_unavailable", "The 'codex' command was not found on PATH."
-        )
-    return CodexClient(os.path.abspath(found))
+    return CodexClient(_program("codex", "The 'codex' command was not found on PATH."))
 
 
-def find_claude() -> ClaudeClient:
-    found = shutil.which("claude")
+def _program(name: str, missing: str, hint: str | None = None) -> str:
+    """Its absolute path, so that the program checked now is the one run from a worktree later."""
+    found = shutil.which(name)
     if found is None:
-        raise LifecycleError(
-            EXIT_UNAVAILABLE, "claude_unavailable", "The 'claude' command was not found on PATH."
-        )
-    return ClaudeClient(os.path.abspath(found))
+        raise LifecycleError(EXIT_UNAVAILABLE, f"{name}_unavailable", missing, hint)
+    return os.path.abspath(found)
