@@ -18,9 +18,10 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from importlib import resources
 from pathlib import Path
+from typing import BinaryIO
 
 from agentview.cli import parse_interval
 from agentview.colors import MANAGER_COLOR
@@ -34,7 +35,13 @@ from agentview.paths import (
     sanitize_display,
 )
 from agentview.sources.sessions import SESSION_ID, SessionReader
-from agentview.sources.transcripts import TAIL_WINDOWS, iter_tail_records
+from agentview.sources.transcripts import (
+    MAX_LINE_BYTES,
+    TAIL_WINDOWS,
+    complete_lines,
+    open_regular,
+    parse_record,
+)
 
 _POWERSHELL_PLAIN = re.compile(r"[A-Za-z0-9_\-./:\\=]+")
 
@@ -87,6 +94,51 @@ def manager_environment(env: Mapping[str, str], ask_permissions: bool) -> dict[s
     return result
 
 
+def _blocks_from_end(fh: BinaryIO) -> Iterator[bytes]:
+    """Read backwards, keeping a split line with the block where it starts."""
+    position = fh.seek(0, os.SEEK_END)
+    suffix = b""
+    while position:
+        size = min(position, TAIL_WINDOWS[0])
+        position -= size
+        fh.seek(position)
+        data = fh.read(size)
+        if len(data) != size:
+            raise OSError("transcript shortened while reading")
+        data += suffix
+        if position:
+            first, newline, data = data.partition(b"\n")
+            # Drop the newline too so complete_lines skips the rest of an oversized line.
+            suffix = first + newline if newline and len(first) <= MAX_LINE_BYTES else b""
+        yield data
+
+
+def _answered_manager(fh: BinaryIO) -> bool:
+    """The last name decides. An answer can come before or after it."""
+    named = answered = False
+    for data in _blocks_from_end(fh):
+        # Skip whole blocks of unrelated records. JSON can spell either type with escapes.
+        if (
+            b'"agent-name"' not in data
+            and (answered or b'"assistant"' not in data)
+            and b"\\u" not in data
+        ):
+            continue
+        for line in reversed(complete_lines(data)):
+            record = parse_record(line) if len(line) <= MAX_LINE_BYTES else None
+            if record is None:
+                continue
+            if not named and record.get("type") == "agent-name":
+                if record.get("agentName") != MANAGER_NAME:
+                    return False
+                named = True
+            elif record.get("type") == "assistant":
+                answered = True
+            if named and answered:
+                return True
+    return False
+
+
 def last_conversation(home: Path, cwd: Path) -> str | None:
     """The session id of the newest agentmanager conversation held in ``cwd``.
 
@@ -100,18 +152,12 @@ def last_conversation(home: Path, cwd: Path) -> str | None:
     except OSError:
         return None
     for _, path in sorted(candidates, reverse=True):
-        name, answered = None, False
         try:
-            records, _complete = iter_tail_records(path, TAIL_WINDOWS[-1])
+            with open_regular(path) as fh:
+                if _answered_manager(fh):
+                    return path.stem
         except OSError:
             continue
-        for _, record in records:
-            if record.get("type") == "agent-name":
-                name = record.get("agentName")
-            elif record.get("type") == "assistant":
-                answered = True
-        if name == MANAGER_NAME and answered:
-            return path.stem
     return None
 
 

@@ -21,6 +21,7 @@ from conftest import commit_file, git, transcript_path, write_jsonl
 from rig import BRIEF, Rig, write_child
 
 INSTRUCTIONS = land.INSTRUCTIONS.read_text(encoding="utf-8")
+MANAGER = land.INSTRUCTIONS.with_name("AGENTMANAGER.md").read_text(encoding="utf-8")
 
 
 @pytest.fixture
@@ -293,6 +294,10 @@ class Stop(Exception):
     """Where GITMANAGER.md says: stop and report it."""
 
 
+class Back(Exception):
+    """Where it says: the change goes back."""
+
+
 class Order:
     """Does what GITMANAGER.md says, with its commands as they stand there, in the land agent's
     place. ``github`` is a clone of the bare repository that stands in for GitHub."""
@@ -305,17 +310,15 @@ class Order:
             "OWNER/REPO": "example/harbor", "NUMBER": "12",
         }  # fmt: skip
 
-    def run(self, command: str) -> str:
+    def run(self, command: str, where: Path | None = None) -> str:
+        """In its own worktree, unless it asks the builder to run it."""
         assert f"`{command}`" in INSTRUCTIONS or f"    {command}\n" in INSTRUCTIONS, command
-        return self._run(command)
-
-    def _run(self, command: str) -> str:
-        names = r"\b(BRANCH|BASE|MAIN|NAME|COMMIT|HASH|NUMBER|OWNER/REPO)\b"
+        names = r"\b(BRANCH|BASE|MAIN|NAME|COMMIT|HASH|TESTS|FILE|NUMBER|OWNER/REPO)\b"
         tool, *words = [
             re.sub(names, lambda m: self.values[m[1]], word) for word in shlex.split(command)
         ]
         if tool == "git":
-            return git(self.own, *words)
+            return git(where or self.own, *words)
         if tool == "gh":
             assert words[:3] == ["pr", "merge", "12"]
             return self.when_allowed(words[words.index("--match-head-commit") + 1])
@@ -364,14 +367,18 @@ class Order:
     def look(self, handed: str | None = None) -> str:
         """Section 1, for the commit that was handed over: the builder's newest, unless given."""
         handed = handed or git(self.rig.worker, "rev-parse", "HEAD")
-        self.run("git fetch origin")
-        url = self.run("git remote get-url origin")
-        if self.run("git remote get-url --push --all origin") != url:
-            raise Stop("pushes go elsewhere")
+        origin = "origin" in self.run("git remote").splitlines()
+        if origin:
+            self.run("git fetch origin")
+            url = self.run("git remote get-url origin")
+            if self.run("git remote get-url --push --all origin") != url:
+                raise Stop("pushes go elsewhere")
         self.run("git checkout --detach BRANCH")
         if self.run("git rev-parse HEAD") != handed:
             raise Stop("the builder has gone on")
-        self.run("git merge origin/BASE")
+        if not self.works("git merge origin/BASE" if origin else "git merge BASE"):
+            self.run("git merge --abort")
+            raise Back("a conflict with the base")
         if self.works("git fetch origin BRANCH"):
             known = self.run("git log -g --format=%H BRANCH").split()
             known += self.run("git log -g --format=%H HEAD").split()
@@ -383,7 +390,25 @@ class Order:
                     raise Stop("not the builder's")
             self.run("git merge -s ours origin/BRANCH")
         self.values["COMMIT"] = self.run("git rev-parse HEAD")
+        self.difference = self.run(
+            "git diff origin/BASE COMMIT" if origin else "git diff BASE COMMIT"
+        )
+        (brief,) = self.rig.store.directory.glob("*.md")
+        if named := re.search(r"Test commit: (\w+)", brief.read_text(encoding="utf-8")):
+            self.values["TESTS"] = named[1]
+            self.check_tests()
         return self.values["COMMIT"]
+
+    def check_tests(self) -> None:
+        """Somebody else's tests are part of the change, as they were written."""
+        if not self.works("git merge-base --is-ancestor TESTS COMMIT"):
+            raise Back("the tests are not in it")
+        files = self.run("git diff --name-only BASE...TESTS").splitlines()
+        if not files:
+            raise Back("no tests in the test commit")
+        for self.values["FILE"] in files:
+            if self.run("git diff TESTS COMMIT -- FILE"):
+                raise Back("the tests were changed")
 
     def push(self) -> None:
         """Section 3, once the commits have been read."""
@@ -406,6 +431,17 @@ class Order:
         self.check_main()
         if not self.works("git -C MAIN merge --ff-only --no-overwrite-ignore origin/BASE"):
             raise Stop("the main checkout cannot follow")
+        return self.close_builder()
+
+    def land_here(self) -> tuple[str, str] | None:
+        """The same without GitHub. None: the base has moved, so it begins again."""
+        self.check_main()
+        if not self.works("git merge-base --is-ancestor BASE COMMIT"):
+            return None
+        self.run("git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT")
+        return self.close_builder()
+
+    def close_builder(self) -> tuple[str, str]:
         untested = self.run("git diff COMMIT BASE")
         if untested:
             self.run("git checkout --detach BASE")
@@ -417,26 +453,37 @@ class Order:
         self.run("git merge --ff-only BASE")
 
 
-@pytest.fixture
-def order(cli_rig: Rig) -> Order:
-    """The builder api has committed, and land-api is at work, in a repository on GitHub."""
-    rig = cli_rig
+def on_github(rig: Rig) -> Path:
+    """Gives the repository an origin. Returns the clone that acts for GitHub."""
     remote, clone = rig.repo.parent / "github.git", rig.repo.parent / "elsewhere"
     git(rig.repo, "init", "-q", "--bare", "-b", "main", str(remote))
     git(rig.repo, "remote", "add", "origin", str(remote))
     git(rig.repo, "push", "-q", "-u", "origin", "main")
     git(rig.repo, "clone", "-q", str(remote), str(clone))
-    rig.spawn()
-    commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
-    assert rig.land().error is None
-    rig.fake.set_status("00000002", "busy")
+    return clone
+
+
+def hand_over(rig: Rig, github: Path | None = None, **kw: str) -> Order:
+    """land-api is at work on what the builder api has committed."""
+    out = rig.land(**kw)
+    assert out.error is None and out.agent is not None
+    job, session = out.agent.job_id, out.agent.session_id
+    assert job is not None and session is not None
+    rig.fake.set_status(job, "busy")
+    order = Order(rig, github)
     write_jsonl(  # where Claude Code's transcript says it works
-        transcript_path(
-            rig.home, str(clone.parent / "harbor-land-api"), "00000002-0000-4000-8000-000000000000"
-        ),
-        [{"cwd": str(clone.parent / "harbor-land-api")}],
+        transcript_path(rig.home, str(order.own), session), [{"cwd": str(order.own)}]
     )
-    return Order(rig, clone)
+    return order
+
+
+@pytest.fixture
+def order(cli_rig: Rig) -> Order:
+    """The builder api has committed, and land-api is at work, in a repository on GitHub."""
+    github = on_github(cli_rig)
+    cli_rig.spawn()
+    commit_file(cli_rig.worker, "health.py", "OK = 200\n", "Add health")
+    return hand_over(cli_rig, github)
 
 
 def closed(order: Order) -> None:
@@ -676,6 +723,8 @@ def test_waiting_for_a_land_agent_says_whether_the_builder_is_closed(order: Orde
             home=rig.home, claude=lambda: rig.claude,
         )  # fmt: skip
 
+    # The verdict is one of the checks, and pending until the user has said yes.
+    assert "until every check except `review`" in " ".join(INSTRUCTIONS.split())
     rig = order.rig
     order.look()
     order.push()
@@ -687,25 +736,19 @@ def test_waiting_for_a_land_agent_says_whether_the_builder_is_closed(order: Orde
     assert wait() == (0, "land-api finished")
 
 
-def test_the_whole_order_without_github(cli_rig: Rig) -> None:
-    rig, order = cli_rig, Order(cli_rig)
+def test_the_whole_order_without_an_origin(cli_rig: Rig) -> None:
+    rig = cli_rig
     rig.spawn()
     commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
-    assert rig.land(weight="tiny").error is None
-    rig.fake.set_status("00000002", "busy")
+    order = hand_over(rig, weight="tiny")
     commit_file(rig.repo, "docs.md", "x\n", "Someone else's work")
-    order.run("git checkout --detach BRANCH")
-    order._run("git merge BASE")
-    order.values["COMMIT"] = order.run("git rev-parse HEAD")
-    order.check_main()
+    order.look()
+    assert "health.py" in order.difference and "docs.md" not in order.difference
     commit_file(rig.repo, "late.md", "x\n", "And more, meanwhile")  # so it is not what was tested
+    assert order.land_here() is None
     assert not order.works("git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT")
-    order._run("git merge BASE")
-    order.values["COMMIT"] = order.run("git rev-parse HEAD")
-    order.run("git merge-base --is-ancestor BASE COMMIT")
-    order.run("git -C MAIN merge --ff-only --no-overwrite-ignore COMMIT")
-    assert order.run("git diff COMMIT BASE") == ""
-    assert order.run("agentview close NAME --repo MAIN --merged-into BASE --json") == "0"
+    order.look()
+    assert order.land_here() == ("", "0")
     order.leave()
     closed(order)
     assert rig.branches() == ["main"]
@@ -758,3 +801,157 @@ def test_every_command_in_the_instructions_is_complete() -> None:
             commands.build_parser(name).parse_args(words)  # type: ignore[arg-type]
     for forbidden in ("--force", "branch -D", "reset --hard", "--squash", "--admin", "--delete"):
         assert forbidden not in INSTRUCTIONS
+
+
+# --------------------------------------------------------------------------- independent tests
+
+
+def taught(rig: Rig, command: str, where: Path) -> str:
+    """Runs a Git command of AGENTMANAGER.md as it stands there."""
+    assert f"`{command}`" in MANAGER, command
+    values = {"NAME": "api", "PATH": str(rig.repo)}
+    tool, *words = [
+        re.sub(r"\b(NAME|PATH)\b", lambda m: values[m[1]], word) for word in shlex.split(command)
+    ]
+    assert tool == "git"
+    return git(where, *words)
+
+
+def write_tests(rig: Rig, content: str = "assert OK == 200\n") -> str:
+    """api-tests commits its tests. Returns the brief, which now names that commit."""
+    commit_file(rig.repo.parent / "harbor-api-tests", "test_health.py", content, "Test health")
+    assert "`Test commit: HASH`" in MANAGER
+    commit = taught(rig, "git -C PATH rev-parse agentview/NAME-tests", rig.repo)
+    return f"{BRIEF}Test commit: {commit}\n"
+
+
+def take_tests(rig: Rig) -> None:
+    taught(rig, "git merge --no-edit agentview/NAME-tests", rig.worker)
+
+
+@pytest.mark.parametrize("base_moved", [False, True])
+@pytest.mark.parametrize("origin", [True, False])
+def test_independent_tests_land_with_the_change(
+    cli_rig: Rig, origin: bool, base_moved: bool
+) -> None:
+    rig = cli_rig
+    github = on_github(rig) if origin else None
+    assert rig.spawn("api-tests").error is None
+    brief = write_tests(rig)
+    if base_moved:  # so the builder starts from a commit that the tests do not have
+        commit_file(rig.repo, "docs.md", "x\n", "Someone else's work")
+        if origin:
+            git(rig.repo, "push", "-q", "origin", "main")
+    assert rig.spawn().error is None
+    take_tests(rig)
+    commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
+
+    order = hand_over(rig, github, brief=brief, weight="risky")
+    order.look()
+    assert "health.py" in order.difference and "test_health.py" in order.difference
+    assert rig.close("api-tests").error.code == "unmerged"
+    if origin:
+        order.push()
+        assert order.merge() and order.finish() == ("", "0")
+    else:
+        assert order.land_here() == ("", "0")
+    order.leave()
+    closed(order)
+    assert rig.close("api-tests").error is None  # its commits have landed with the builder's
+    assert rig.branches() == ["main"] and rig.fake.jobs == {}
+    assert (rig.repo / "test_health.py").read_text() == "assert OK == 200\n"
+
+
+@pytest.mark.parametrize("how", ["edited", "deleted", "copied"])
+def test_a_change_without_its_independent_tests_goes_back(cli_rig: Rig, how: str) -> None:
+    rig, name = cli_rig, "test_health.py"
+    assert rig.spawn("api-tests").error is None
+    brief = write_tests(rig)
+    assert rig.spawn().error is None
+    if how == "copied":  # the same files, but nobody can see where they come from
+        commit_file(rig.worker, name, "assert OK == 200\n", "Copy the test")
+    else:
+        take_tests(rig)
+        if how == "edited":
+            commit_file(rig.worker, name, "assert OK\n", "Adjust the test")
+        else:
+            git(rig.worker, "rm", "-q", name)
+            git(rig.worker, "commit", "-q", "-m", "Remove the test")
+    order = hand_over(rig, brief=brief)
+    with pytest.raises(Back, match="not in it" if how == "copied" else "were changed"):
+        order.look()
+    # Corrected by the builder, it is judged again.
+    if how == "copied":
+        take_tests(rig)
+    else:
+        git(rig.worker, "checkout", "-q", "agentview/api-tests", "--", name)
+        git(rig.worker, "commit", "-q", "-m", "Restore the test")
+    commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
+    order.look()
+    assert order.land_here() == ("", "0")
+
+
+def test_a_test_commit_without_tests_goes_back(cli_rig: Rig) -> None:
+    """The brief names what api-tests started from, so there is nothing to compare."""
+    start = git(cli_rig.repo, "rev-parse", "main")
+    cli_rig.spawn()
+    commit_file(cli_rig.worker, "health.py", "OK = 200\n", "Add health")
+    order = hand_over(cli_rig, brief=f"{BRIEF}Test commit: {start}\n")
+    with pytest.raises(Back, match="no tests"):
+        order.look()
+
+
+def test_a_wrong_test_is_corrected_by_its_writer(cli_rig: Rig) -> None:
+    rig = cli_rig
+    assert rig.spawn("api-tests").error is None
+    old = write_tests(rig, "assert OK == 201\n")
+    assert rig.spawn().error is None
+    take_tests(rig)
+    commit_file(rig.worker, "health.py", "OK = 200\n", "Add health")
+    new = write_tests(rig)
+    take_tests(rig)
+    order = hand_over(rig, brief=old)
+    with pytest.raises(Back, match="were changed"):
+        order.look()
+    order.leave()
+    closed(order)
+    order = hand_over(rig, brief=new)  # a new landing, since the old one keeps its brief
+    order.look()
+    assert order.land_here() == ("", "0")
+    order.leave()
+    closed(order)
+    assert rig.close("api-tests").error is None
+
+
+@pytest.mark.parametrize("origin", [True, False])
+def test_the_builder_resolves_a_conflict_with_the_base(cli_rig: Rig, origin: bool) -> None:
+    rig = cli_rig
+    github = on_github(rig) if origin else None
+    assert rig.spawn("api-tests").error is None
+    brief = write_tests(rig)
+    assert rig.spawn().error is None
+    take_tests(rig)
+    commit_file(rig.worker, "README.md", "hello, healthy\n", "Describe health")
+    order = hand_over(rig, github, brief=brief)
+    if origin:  # the main checkout does not have it yet
+        order.someone_pushes("README.md")
+    else:
+        commit_file(rig.repo, "README.md", "README.md\n", "Someone else's README.md")
+    with pytest.raises(Back, match="conflict"):
+        order.look()
+
+    with pytest.raises(subprocess.CalledProcessError):
+        order.run("git merge origin/BASE" if origin else "git merge BASE", rig.worker)
+    commit_file(rig.worker, "README.md", "README.md, healthy\n", "Merge the base")
+    order.look()
+    if origin:
+        order.push()
+        assert order.merge() and order.finish() == ("", "0")
+    else:
+        assert order.land_here() == ("", "0")
+    git(rig.repo, "merge-base", "--is-ancestor", order.values["TESTS"], "main")
+    order.leave()
+    closed(order)
+    assert rig.close("api-tests").error is None
+    assert rig.branches() == ["main"] and rig.fake.jobs == {}
+    assert (rig.repo / "README.md").read_text() == "README.md, healthy\n"
