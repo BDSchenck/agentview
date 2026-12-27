@@ -22,8 +22,9 @@ python -m venv .venv
   background-agent output changes, update the fake from a real run in a throwaway, trusted
   repository, never from a real transcript or `claude agents` listing.
 - The control path must stay unforced: no process signals, `--force`, `-D`, `reset`, `clean`
-  or Claude Code discard flags. The lifecycle tests check this. The one exception is a Codex launch
+  or Claude Code discard flags (`tests/test_close.py` checks this). The one exception is a Codex launch
   that did not start properly, which the call that started it ends with SIGTERM.
+- Tests sit in the file of the module they are about; what they share is in `tests/conftest.py`.
 - If the README animation should change, regenerate it with `python scripts/record_demo.py`.
 - Note user-visible changes in `CHANGELOG.md`.
 

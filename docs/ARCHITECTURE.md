@@ -1,11 +1,12 @@
 # Architecture
 
-The readout is a read-only observer. It never writes to Claude Code's files or to any
+The readout is a read-only observer. It never writes to Claude Code's or Codex's files or to any
 repository, and it has no daemon. Every frame is one pass of *read → join → render*.
 
-Three explicit commands, `agentview spawn`, `send` and `close`, form a separate control path
-(see [Spawn and close](#spawn-and-close)). They change things only through Claude Code's own
-background-agent commands, `codex exec` and plain, unforced Git operations, and the readout never calls them.
+`agentview spawn`, `send` and `close` form a separate control path (see
+[Spawn and close](#spawn-and-close)). They change things only through Claude Code's own
+background-agent commands, `codex exec` and plain, unforced Git operations, and the readout never
+calls them.
 
 ```mermaid
 flowchart LR
@@ -13,6 +14,7 @@ flowchart LR
   Transcripts[transcript tails] --> Builder
   Usage[incremental usage ledger] --> Builder
   Jobs[claude agents --json --all] --> Builder
+  Codex[Codex rollouts and locks] --> Builder
   Git[read-only git queries] --> Builder
   Builder --> Snapshot[(immutable Snapshot)]
   Snapshot --> Render[Rich renderer]
@@ -26,37 +28,40 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
-| `sources/sessions.py` | Parse `sessions/*.json`, validate each entry, check PID liveness, drop duplicate session ids. |
-| `sources/transcripts.py` | Find a session's transcript, read a bounded tail, and work out the latest human prompt, current activity, closing report, recent tool calls and running subagents. |
-| `sources/jobs.py` | Poll `claude agents --json --all` for background agents' states, with a TTL, a timeout and a fallback. |
-| `sources/usage.py` | TODAY totals: reads transcripts forward from a saved offset and dedupes tokens by API message id. |
-| `sources/git.py` | Discover repositories and worktrees and measure them, with TTL caches. |
-| `snapshot.py` | Join everything: agents ↔ worktrees, tool calls ↔ worktrees, shared-worktree flags, ordering. |
-| `model.py` | Frozen dataclasses and JSON serialisation. |
-| `render.py` | Rich layout for wide, narrow and tiny terminals, plus height fitting in watch mode. |
-| `cli.py` | Flags, the watch loop (collection on a worker thread, rendering and keys on the main thread, opening a selected agent with `claude attach`), and demo driving. |
-| `keys.py` | Raw keys and SGR mouse clicks for the watch loop (Windows console VT input or POSIX cbreak), with bracketed paste, so where the terminal marks pasted text it is never a command. The mode from before the readout started is read once and is the only one ever restored: on any error entering or leaving, on SIGTERM, around Ctrl+Z, and around a child session. |
-| `manager.py` | The `agentview manager` launcher. |
+| **Reading** | |
+| `sources/sessions.py` | The session registry: validation, PID liveness, duplicate session ids. |
+| `sources/transcripts.py` | A session's transcript: its prompts, activity, closing report, tool calls and subagents. |
+| `sources/jobs.py` | `claude agents --json --all`, with a TTL, a timeout and a fallback. |
+| `sources/codex.py` | Codex CLI sessions and which of them are running. |
+| `sources/usage.py` | TODAY's totals. |
+| `sources/git.py` | Repositories and worktrees and their state, with TTL caches. |
+| **Showing** | |
+| `model.py` | The frozen dataclasses of a snapshot, and its JSON. |
+| `snapshot.py` | Joins everything the readers found into one snapshot. |
+| `render.py`, `colors.py` | Draws a snapshot: wide, narrow and tiny layouts, fitted to the height. |
+| `keys.py` | Keys and mouse clicks, and the terminal mode they need. |
+| `cli.py` | The options, the watch loop and the live demo. |
+| `demo/` | The synthetic world, its 26-second timeline and agentmanager's pane. |
+| **Doing** | |
 | `commands.py` | The command lines of `spawn`, `send`, `wait` and `close`: arguments, output and history. |
-| `spawn.py`, `close.py` | Their steps, in order. |
-| `lifecycle.py` | What those commands share: their result and its JSON shape, refusals and exit codes. |
-| `errors.py` | The exit codes, and the error that carries one. |
+| `spawn.py`, `close.py`, `followup.py` | Their steps, in order (`followup.py`: `send` and `wait`). |
+| `lifecycle.py` | What these commands share: their result and its JSON, refusals, finding a record or a CLI. |
 | `occupancy.py` | Who is in a worktree, by every account there is. |
-| `claude.py` | The adapter for `claude --bg`, `claude agents --json --all`, `claude stop` and `claude rm`. |
-| `git_control.py` | Fresh, uncached Git checks and the only Git changes: `worktree add -b`, `worktree remove`, `branch -d`. |
+| `claude.py`, `codex.py` | The adapters for `claude --bg`, `agents`, `stop` and `rm`, and for `codex exec`. |
+| `git_control.py` | Fresh, uncached Git checks and the only Git changes. |
 | `managed.py` | One small record per spawned agent, and the lifecycle lock. |
-| `followup.py` | `agentview send` (Codex agents) and `agentview wait` (both kinds). |
-| `codex.py` | The adapter for `codex exec`: permissions, launch, resume and the output folder. |
 | `history.py` | The history of spawn, send and close, and `agentview log`. |
-| `demo/` | The synthetic world and its 26-second timeline. |
-| `colors.py` | Eight agent colours and six repository colours. That's the whole colour system. |
+| `manager.py` | The `agentview manager` launcher. |
+| `errors.py`, `paths.py` | Exit codes; paths and making other programs' text safe. |
 
 ## Sessions
 
 Claude Code rewrites `sessions/<pid>.json` on every status change. Entries are validated: they
 need a session id that is a plain file name (letters, digits, `.`, `_` and `-`; it names the
-transcript file), a positive 32-bit PID and an absolute cwd, and files over 64 KiB are refused. Each entry then gets a liveness check: `os.kill(pid, 0)` on POSIX, or `OpenProcess` +
-`GetExitCodeProcess` on Windows. By default agentview shows live sessions of kind
+transcript file), a positive 32-bit PID and an absolute cwd, and files over 64 KiB are refused. Each
+entry then gets a liveness check: `os.kill(pid, 0)` on POSIX, or `OpenProcess` +
+`GetExitCodeProcess` on Windows. On Linux an entry is also dead when its PID now belongs to a process
+with another start time. By default agentview shows live sessions of kind
 `interactive` and `bg` (Claude Code background agents, which also carry an 8-character
 `jobId`); `--all` adds other kinds and dead ones. A session whose registry name is
 `agentmanager` is listed first; that is presentation only and grants nothing.
@@ -167,8 +172,9 @@ agentview looks for it in Linux's `/proc/locks` instead. Elsewhere it cannot be 
 record that it waits for an approval, so such a conversation reads as working.
 
 Listed are all running sessions, and `codex exec` runs written to in the last 7 days whose folder is in
-a linked worktree that still exists and is no newer than they are. Subagents have files of their own and are shown under the session
-that started them. Codex's tokens and tool calls are not part of TODAY.
+a linked worktree that still exists and is no newer than they are. Where running cannot be told,
+conversations written to in the last hour are listed too. Subagents have files of their own and are
+shown under the session that started them. Codex's tokens and tool calls are not part of TODAY.
 
 `codex.py` runs `codex exec` detached, with its output in a private folder under
 `~/.agentview/codex/`. Its default permission profile lets commands write the worktree, the temporary
@@ -254,12 +260,13 @@ selected one, moving as little as possible from the frame before (`top`).
 are UTC RFC 3339 with milliseconds (`2026-01-15T12:00:32.000Z`), path fields (`cwd`, `path`)
 use `/`, and values that couldn't be measured are `null` (never `0`). For file tools,
 `activity[].target` is the path exactly as the tool received it (a Windows path keeps its `\`);
-other targets are sanitised and shortened for display, and a shell command's leading `cd PATH` is left out. `relative_target` uses `/`.
+other targets are sanitised and shortened for display, and a shell command's leading `cd PATH` is
+left out. `relative_target` uses `/`.
 
 ```text
 Snapshot  schema_version, generated_at, demo, agents[], activity[], repos[], today, notices[]
-Agent     id, pid (null once its process has ended), name, color, kind, liveness, status, status_text, status_since, waiting_for,
-          cwd, repo_id, worktree_id, latest_prompt, latest_prompt_at, last_activity_at,
+Agent     id, pid (null once its process has ended), name, color, kind, liveness, status,
+          status_text, status_since, waiting_for, cwd, repo_id, worktree_id, latest_prompt, latest_prompt_at, last_activity_at,
           started_at, subagents[], context_tokens, provider, job_id, job_state, outcome,
           outcome_text, task, result, quiet_since
 Subagent  id, parent_session_id, name, description, agent_type, spawn_depth, cwd, worktree_id,
@@ -273,8 +280,8 @@ Worktree  id, repo_id, path, label, branch, head_sha, is_main, is_bare, is_detac
 Today     local_date, agents, tool_calls, tokens_in, tokens_out
 ```
 
-`provider` is `claude` or `codex`. `status` is one of `busy`, `idle`, `waiting`, `unknown` or `dead`. For background agents,
-`job_state` is Claude Code's own `working`, `blocked`, `done`, `failed` or `stopped`; `outcome` is
+`provider` is `claude` or `codex`. `status` is one of `busy`, `idle`, `waiting`, `unknown` or `dead`.
+For background agents, `job_state` is Claude Code's own `working`, `blocked`, `done`, `failed` or `stopped`; `outcome` is
 `working`, `needs_you`, `failed`, `stopped` or one of those [above](#background-agents), and
 `outcome_text` says it in words. `result` is set only when the agent is not working. An ended agent
 that is still listed has `status` and `liveness` `dead`; read `outcome` to see how it ended. All of
@@ -298,63 +305,67 @@ that any of trunk, its local branch and the main checkout's branch has.
 - `repos/harbor` and `repos/orbit`: two small real repositories. Worker worktrees are created
   beside them (`repos/harbor-api` and so on), exactly where `agentview spawn` would put them.
 
-`demo/timeline.py` is a list of `(seconds, action)` pairs telling the two-prompt story:
-agentmanager spawns four agents in one turn (t=3 to 3.75), they edit, test and commit, and one
-runs a subagent. One asks a question with Claude Code's AskUserQuestion tool (t=6); the
-user selects it in the readout and presses Enter, so its session takes the readout's pane,
-picks an answer in the popup and leaves it again (t=7.5 to 11.75). Then
-agentmanager reviews and merges the branches with `--no-ff` and closes the four agents
-(t=17.25 to 21.25). `advance_to(t)` applies everything up to `t`: writing transcript
-records, adding and removing registry entries, and running the matching Git commands
-(`worktree add`, commits, `merge`, `worktree remove`, `branch -d`) with fixed author dates.
-Commands shown in transcripts are display text written exactly as the real CLI takes them (a
-test parses them with the real parsers); they are never executed. The live demo advances in
-real time on a background thread and rebuilds the world every 26 seconds. The recorder draws
-one frame per event time, held until the next one, plus a frame every second and every 1/8
-second while a prompt is being typed, so every spawn and close is a frame and the typing animates.
+The normal readers do the rest. `demo/timeline.py` is a list of `(seconds, action)` pairs, whose
+story its docstring tells. `advance_to(t)` applies everything up to `t`: writing transcript records,
+adding and removing registry entries, and running the matching Git commands with fixed author dates.
+Commands shown in transcripts are display text, written exactly as the real CLI takes them (a test
+parses them with the real parsers); they are never executed, and their output is prepared text,
+except the list of commits before the merge. The toy projects' final state is real: the tests run
+their tests and their quick start.
 
-With `--with-manager` (and in the README recording) the screen is split 50/50:
-`demo/manager_pane.py` reads agentmanager's transcript back and draws it in the style of the
-modern Claude Code CLI (its start-up banner, prompts on a grey band, runs of tool calls summed
-up as "Read 2 files, ran 4 shell commands" with the running command under them, the input
-between two rules, where each prompt is typed before it is sent, and the author's own status
-line beneath it), beside
-the normal readout. It is a simulation built from the transcript; nothing runs Claude Code.
-The recording is 156 × 42 cells, which Rich draws at 1922 × 1075 px, pinned to 1920 × 1080.
+The live demo advances in real time on a background thread and rebuilds the world every 26 seconds.
+The recorder (`scripts/record_demo.py`) draws one frame per event time, held until the next one, plus
+a frame every second and every 1/8 second while a prompt is being typed. The recording is 156 × 42
+cells, which Rich draws at 1922 × 1075 px, pinned to 1920 × 1080.
+
+With `--with-manager` the screen is split 50/50: `demo/manager_pane.py` reads agentmanager's
+transcript back and draws it in the style of the Claude Code CLI, beside the normal readout. Nothing
+runs Claude Code.
 
 ## Spawn and close
 
-**spawn** validates the name (`[a-z][a-z0-9-]{0,31}`, not `agentmanager` or a Windows device
-name), the task (not empty, no NUL, not starting with `-`, at most 8 KiB), the optional `--model`
-(at most 200 characters from `A-Za-z0-9._:/@[]-`, starting with a letter or digit, so never an
-option or anything cmd.exe interprets) and `--effort` (one of Claude Code's levels), checks a Windows
-batch-file `claude` for cmd.exe metacharacters, and checks that `claude --help` offers `--bg`.
-The lifecycle lock lets one spawn or close run at a time per Claude home; a second one, such
-as an agent's parallel tool call, waits up to two minutes for its turn rather than failing.
-Under the lifecycle lock it refuses an existing record, a running background agent with the
-same name, an existing `agentview/<name>` branch, or anything at `<repo>-<name>`, and requires
-the main checkout to be on the base with no merge, rebase, cherry-pick or revert in progress
-(close merges back there). It then saves
-an id-less record, runs `git worktree add -b agentview/<name> <path> <base commit>`, and runs
-`claude --bg -n <name> [--model <model>] [--effort <level>] [--dangerously-skip-permissions] <task>`
-in the new worktree. The job id
-comes only from the `backgrounded · <id> · <name>` line, and launch counts as confirmed only
-when `claude agents --json --all` lists that id with the same name, worktree and a session id
-starting with the job id. The record is then saved with both ids. If Claude Code rejects the
-workspace as untrusted (nothing started) and the new worktree is still exactly as created (its
-registration, branch and commit; no file of any kind added; nothing in progress) with nobody in
-it, spawn removes it, its branch and the record, so the same spawn can be rerun after the trust
-prompt. It does the same when `claude --bg` failed in any other way without announcing a job
-(`launch_failed`; the message carries the first 300 characters of its stderr, sanitised). In both
-cases Claude Code must also list no job that is new since before the launch and has the agent's
-name, a folder in the worktree or no known folder. Any doubt keeps all of it, and a removal that
-fails half way is reported. A launch that timed out, was ended by a signal, or announced a job in
-any form is unconfirmed: it is never undone. Spawn never launches twice. The `claude` path is made absolute first, so the program checked is the one run from the worktree.
+The control path never signals an agent that is at work (a Codex launch that fails or is interrupted
+before spawn has reported it is ended), and never uses `--force`, `-D`, `reset`, `clean` or Claude
+Code's discard flags. A `git` or `claude` command agentview started itself that exceeds its timeout is
+ended by Python, and the step is reported as unconfirmed. The lifecycle lock lets one spawn, send or
+close run at a time per Claude home; another one, such as an agent's parallel tool call, waits up to
+two minutes for its turn.
 
-**close** resolves an exact name or full session id among the records for the repository, and
-reconciles the record with Claude Code's list (same session id, name and worktree; any other
-running background job in the worktree, or in an unknown folder, refuses). Before stopping
-anything it reads the registry and transcripts afresh and requires that:
+### Spawn
+
+Before it makes anything, spawn checks
+
+- the arguments: the name (`[a-z][a-z0-9-]{0,31}`, not `agentmanager` or a Windows device name), the
+  task (not empty, no NUL, not starting with `-`, at most 8 KiB), `--model` (at most 200 characters from
+  `A-Za-z0-9._:/@[]-`, starting with a letter or digit, so never an option or anything cmd.exe
+  interprets) and `--effort` (one of the CLI's levels);
+- that a Windows batch-file `claude` gets nothing cmd.exe would interpret, and that `claude --help`
+  offers `--bg`. The `claude` path is made absolute first, so the program checked is the one run;
+- under the lifecycle lock, that the main checkout is on the base with no merge, rebase, cherry-pick
+  or revert in progress (close merges back there), and that there is no record, running background
+  agent, `agentview/<name>` branch or `<repo>-<name>` of that name.
+
+It then saves a record without ids, runs `git worktree add -b agentview/<name> <path> <base commit>`
+and, in the new worktree, `claude --bg -n <name> [--model <model>] [--effort <level>]
+[--dangerously-skip-permissions] <task>`. The job id comes only from the `backgrounded · <id> · <name>`
+line. The launch counts as confirmed only when `claude agents --json --all` lists that id with the
+same name, worktree and a session id starting with the job id; the record is then saved with both.
+
+**A failed launch is undone** if Claude Code rejected the workspace as untrusted, or `claude --bg`
+failed in any other way without announcing a job (`launch_failed`; the message carries the first 300
+characters of its stderr, sanitised), so that the same spawn can be run again. The worktree must still
+be exactly as created (its registration, branch and commit; no file of any kind added; nothing in
+progress) with nobody in it, and Claude Code must list no job that is new since before the launch and
+has the agent's name, a folder in the worktree or no known folder. Any doubt keeps all of it, and a
+removal that fails half way is reported. A launch that timed out, was ended by a signal, or announced
+a job in any form is unconfirmed: it is never undone. Spawn never launches twice.
+
+### Close
+
+Close resolves an exact name or full session id among the records for the repository, and reconciles
+the record with Claude Code's list (same session id, name and worktree; any other running background
+job in the worktree, or in an unknown folder, refuses). Before stopping anything it reads the registry
+and transcripts afresh and requires that:
 
 - Claude Code and the registry agree: a live registry entry for a job Claude Code does not
   list as running refuses;
@@ -367,58 +378,36 @@ anything it reads the registry and transcripts afresh and requires that:
   so a quiet subagent still counts, also once the agent itself has stopped; one untouched for
   24 hours is treated as a crash leftover);
 - no other live session, or unfinished subagent of one (again with no display limit), is
-  inside the worktree;
+  inside the worktree, and no other Codex session that holds its lock was started or last worked
+  there, or works in a folder that cannot be told;
 - the main checkout is on the recorded base, clean, with no merge, rebase, cherry-pick or
   revert in progress;
 - the worktree is the registered linked worktree on `agentview/<name>`, not locked, prunable or
   a symlink; it has no staged, unstaged or untracked changes, no files marked assume-unchanged
   or skip-worktree (whose edits `git status` hides), no checked-out submodules, and no ignored
-  files other than regenerable caches (`__pycache__`, `.pytest_cache`, `.mypy_cache`,
-  `.ruff_cache`, `.tox`, `.nox`, `.venv` and `node_modules` folders, `*.pyc`), which `git worktree remove` deletes;
+  files other than regenerable caches (`DISPOSABLE` in `close.py`), which `git worktree remove` deletes;
 - its tip is an ancestor of the base (`git merge-base --is-ancestor`, with replacement refs
   ignored so only real history counts).
 
-Then: the agent's state is read once more (it may have been given new work meanwhile);
-`claude stop <job id>`, waiting until the job is listed without a pid and its registry entry
-is gone (if it does not go, close stops there and reports the agent as stopped); every check
-again (a change during shutdown keeps everything and is reported);
-`claude rm <job id>`, waiting until it is gone; every check one last time; plain
-`git worktree remove`; plain `git branch -d`; and finally the record is deleted. Every step is
-reported in `completed` only once verified, so a refusal or failure part way says exactly what
-is left. These checks narrow the window for a concurrent writer but cannot close it: a file
-written between the last check and the removal is lost with the worktree, as with
+Then, in this order:
+
+1. the agent's state is read once more: it may have been given new work meanwhile;
+2. `claude stop <job id>`, waiting until the job is listed without a pid and its registry entry
+   is gone (if it does not go, close stops there and reports the agent as stopped);
+3. every check again: a change during shutdown keeps everything and is reported;
+4. `claude rm <job id>`, waiting until it is gone;
+5. every check one last time;
+6. plain `git worktree remove`, plain `git branch -d`, and finally the record is deleted.
+
+Every step is reported in `completed` only once verified, so a refusal or failure part way says
+exactly what is left. These checks narrow the window for a concurrent writer but cannot close it: a
+file written between the last check and the removal is lost with the worktree, as with
 `git worktree remove` itself.
 
 Claude Code may end a finished, unattached job's process by itself. The job is then listed with
-state `done` but no pid, and its registry entry is gone. Close skips `claude stop`, since there is
-nothing to stop, and makes every other check. If the process ends just before `claude stop`,
-which fails on an exited job, close reads the list again and carries on only if the job is no
-longer running.
-
-The control path never signals an agent that is at work (a Codex launch that fails or is interrupted
-before spawn has reported it is ended), and never uses `--force`, `-D`, `reset`,
-`clean` or Claude Code's discard flags. (A `git` or `claude` command agentview started itself
-that exceeds its timeout is ended by Python, and the step is reported as unconfirmed.) Each
-command prints one JSON object with `--json`:
-
-```text
-schema_version, command, ok, agent{session_id, job_id, name, repo, worktree, branch, base},
-completed[], remaining[], attach_command, error{code, message, hint}
-```
-
-`agent` also has `provider`, and for a Codex agent `sandbox`, `pid` and `run_directory`.
-
-`--task-file` reads the task as bytes, from a file or standard input, and decodes them as UTF-8
-without changing line ends or anything else.
-
-A spawn given `--model` or `--effort` also has `model` or `effort`, as requested; without the
-flag the key is absent. They are not kept in the agent's record.
-
-Exit codes: 0 done, 1 failed or unconfirmed, 2 invalid input, 3 unavailable (no `claude`,
-no background agents, untrusted workspace, unsafe batch file), 4 refused, 130 interrupted.
-Records live in `~/.agentview/managed/<digest of the Claude home>/`, one JSON file per agent,
-written atomically and validated on every read; a record is evidence of ownership, and every
-location in it is re-derived and checked against Git before use.
+state `done` but no pid, and its registry entry is gone. Close skips step 2 and makes every other
+check. If the process ends just before `claude stop`, which fails on an exited job, the list is read
+again and close carries on only if the job is no longer running.
 
 ### Codex agents
 
@@ -426,7 +415,7 @@ location in it is re-derived and checked against Git before use.
 `CodexClient.launch`, which returns once `codex exec` has named its session and its turn is under way.
 It needs `/proc/locks`, and `claude` to see who else is in a worktree. The record gets one more key,
 `codex{sandbox, pid, process_start, run_directory}`; the session id is Codex's and `job_id` is null.
-Records without that key are Claude Code agents'. A launch that failed is undone as above.
+A launch that failed is undone as above.
 
 `send` takes the lifecycle lock, requires that the recorded process has ended and that nobody holds
 the session's lock, runs `codex exec … resume <id>` with the recorded sandbox choice, saves the new
@@ -438,11 +427,30 @@ session whose file is missing or not understood refuses. There is nothing to sto
 list, so it goes on with the Git steps, repeating every check before the removal, and then deletes
 the run's three output files if their folder is directly inside `~/.agentview/codex/`.
 
-For agents of both kinds, close also refuses while another Codex session that holds its lock was
-started or last worked in the worktree, or works in a folder that cannot be told.
-
 `wait` reads only: every 3 seconds the record and then the registry and `claude agents` (Claude Code), or
 the process, the lock and the session file (Codex). It takes no lock and leaves no history.
+
+### Results
+
+With `--json`, spawn, send and close print one object:
+
+```text
+schema_version, command, ok,
+agent{provider, session_id, job_id, name, repo, worktree, branch, base},
+completed[], remaining[], attach_command, error{code, message, hint}
+```
+
+For a Codex agent, `agent` also has `sandbox`, `pid` and `run_directory`. A spawn given `--model` or
+`--effort` also has `model` or `effort`, as requested; without the option the key is absent. They are
+not kept in the agent's record.
+
+Exit codes: 0 done, 1 failed or unconfirmed, 2 invalid input, 3 unavailable (no `claude`,
+no background agents, untrusted workspace, unsafe batch file), 4 refused, 130 interrupted; `wait` adds
+5 needs you and 6 still working.
+
+Records live in `~/.agentview/managed/<digest of the Claude home>/`, one JSON file per agent,
+written atomically and validated on every read; a record is evidence of ownership, and every
+location in it is re-derived and checked against Git before use.
 
 ### History
 
@@ -482,10 +490,12 @@ In `--watch`, the highlighted row is an agent id. Enter (or a click, mapped to a
 the layout's row map) builds `claude attach <job id>` from the job id in the agent's registry
 entry, which is kept only when it is the prefix of that entry's session id and of no other
 registered session's; an agent without one, or of any kind but `bg`, is not opened. An agent
-whose process has ended opens too while Claude Code lists it: `claude attach` restarts it. Enter acts only on a row that is visible, and a
-highlight whose agent leaves or no longer fits is dropped; presses that arrive with a resize are
-ignored, since the rows they refer to have moved. The loop stops Rich's live display,
-hands the terminal back (`KeyReader.suspend`), runs the command until it exits, then takes the
-terminal again and refreshes, without starting a second collector if one is still running. A
-launch error or a non-zero exit is shown briefly on TODAY's rule. When standard input is not a
-terminal, no keys are read and the rule offers only Ctrl+C.
+whose process has ended opens too while Claude Code lists it: `claude attach` restarts it. A Codex
+agent opens with `codex resume` once its process is known to have ended.
+
+Enter acts only on a row that is visible, and a highlight whose agent leaves or no longer fits is
+dropped; presses that arrive with a resize are ignored, since the rows they refer to have moved. The
+loop stops Rich's live display, hands the terminal back (`KeyReader.suspend`), runs the command until
+it exits, then takes the terminal again and refreshes, without starting a second collector if one is
+still running. A launch error or a non-zero exit is shown briefly on TODAY's rule. When standard input
+is not a terminal, no keys are read and the rule offers only Ctrl+C.
