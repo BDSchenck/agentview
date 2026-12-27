@@ -68,6 +68,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument("--json", action="store_true", help="print the whole snapshot as JSON")
     parser.add_argument(
+        "--brief", action="store_true", help="with --json: leave out the list of recent tool calls"
+    )
+    parser.add_argument(
         "--all", action="store_true", help="also show other session kinds and ended sessions"
     )
     parser.add_argument(
@@ -106,9 +109,12 @@ def _console(no_color: bool) -> Console:
     return Console(no_color=no_color or None, highlight=False)
 
 
-def _print_json(snapshot: Snapshot) -> None:
+def _print_json(snapshot: Snapshot, brief: bool = False) -> None:
+    data = snapshot_to_dict(snapshot)
+    if brief:
+        del data["activity"]  # absent, not empty: an empty list would say that nothing happened
     # ASCII-escaped, so text that no encoding can represent (unpaired surrogates) still prints.
-    sys.stdout.write(json.dumps(snapshot_to_dict(snapshot)) + "\n")
+    sys.stdout.write(json.dumps(data) + "\n")
     sys.stdout.flush()
 
 
@@ -428,7 +434,7 @@ def run_demo(args: argparse.Namespace, console: Console) -> int:
             world.advance_to(SNAPSHOT_TIME)
             snapshot = make_builder().build(world.now, demo=True, refresh_all=True)
             if args.json:
-                _print_json(snapshot)
+                _print_json(snapshot, args.brief)
             elif args.with_manager:
                 from agentview.demo.manager_pane import render_with_manager
 
@@ -462,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.brief and not args.json:
+        parser.error("--brief only works with --json")
     if args.demo and args.root:
         parser.error("--demo uses its own synthetic repositories; drop --root")
     if args.with_manager and not args.demo:
@@ -482,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
         return builder.build(datetime.now(timezone.utc), refresh_all=refresh_all)
 
     if args.json:
-        _print_json(collect(True))
+        _print_json(collect(True), args.brief)
         return EXIT_OK
     if args.watch:
         return run_watch(console, lambda: collect(False), args.interval)

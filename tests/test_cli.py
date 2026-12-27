@@ -36,6 +36,14 @@ def test_json_output_is_clean(capsys, empty_home) -> None:
     assert data["schema_version"] == 1 and data["agents"] == []
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_brief_json_only_leaves_out_the_activity(capsys) -> None:
+    whole = json.loads(run(capsys, "--demo", "--json")[1])
+    brief = json.loads(run(capsys, "--demo", "--json", "--brief")[1])
+    assert whole["activity"] and set(whole) - set(brief) == {"activity"}
+    assert [a["name"] for a in brief["agents"]] == [a["name"] for a in whole["agents"]]
+
+
 def test_watch_needs_a_terminal(capsys, empty_home) -> None:
     code, out, _ = run(capsys, "--watch")
     assert code == 2
@@ -50,6 +58,7 @@ def test_watch_needs_a_terminal(capsys, empty_home) -> None:
         ["--interval", "nan"],
         ["--interval", "inf"],
         ["--demo", "--root", "x"],
+        ["--brief"],
     ],
 )
 def test_usage_errors(capsys, empty_home, argv) -> None:
