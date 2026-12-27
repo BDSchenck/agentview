@@ -1,5 +1,5 @@
-"""What ``agentview spawn``, ``send``, ``wait`` and ``close`` share: their result, their refusals,
-and how they find an agent's record and its CLI."""
+"""What ``agentview spawn``, ``land``, ``send``, ``wait`` and ``close`` share: their result, their
+refusals, and how they find an agent's record and its CLI."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import os
 import shutil
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -35,7 +35,7 @@ from agentview.paths import codex_home, sanitize_display
 from agentview.sources.codex import CodexReader
 from agentview.sources.sessions import UUID
 
-Command = Literal["spawn", "send", "close"]
+Command = Literal["spawn", "land", "send", "close"]
 CodexSessions = Callable[[], CodexReader]  # a fresh reader for every check
 SCHEMA_VERSION = 1
 
@@ -44,8 +44,8 @@ class LifecycleError(CommandError):
     """One of agentview's own checks said no, as opposed to a ``git`` or ``claude`` that failed."""
 
 
-def invalid(code: str, message: str) -> LifecycleError:
-    return LifecycleError(EXIT_INVALID, code, message)
+def invalid(code: str, message: str, hint: str | None = None) -> LifecycleError:
+    return LifecycleError(EXIT_INVALID, code, message, hint)
 
 
 def refuse(code: str, message: str, hint: str | None = None) -> LifecycleError:
@@ -60,16 +60,17 @@ def record_error(exc: RecordError) -> LifecycleError:
 
 @dataclass
 class Outcome:
-    """What one spawn, send or close did. ``completed`` lists only steps verified to have happened."""
+    """What one spawn, land, send or close did. ``completed`` lists only steps verified to have
+    happened."""
 
     command: Command
     agent: ManagedAgent | None = None
     completed: list[str] = field(default_factory=list)
     remaining: list[str] = field(default_factory=list)
     attach_command: str | None = None
-    model: str | None = None  # spawn: as requested; None leaves the choice to its CLI
+    model: str | None = None  # spawn, land: as requested; None leaves the choice to its CLI
     effort: str | None = None
-    # For the history only: the main checkout, and the commit started from or merged.
+    # For the history only: the main checkout, and the commit started from, to land or merged.
     repo: Path | None = None
     commit: str | None = None
     error: CommandError | None = None
@@ -132,6 +133,7 @@ def _agent_json(agent: ManagedAgent) -> dict[str, object]:
         "branch": agent.branch,
         "base": agent.base,
         **(_codex_json(agent.codex) if agent.codex else {}),
+        **({"landing": asdict(agent.landing)} if agent.landing else {}),
     }
 
 
@@ -154,6 +156,7 @@ def find_record(store: ManagedStore, selector: str, common_dir: Path) -> Managed
         raise refuse(
             "not_managed",
             f"No agent started by agentview spawn matches {selector!r} in this repository.",
+            "See the agents and their repositories with: agentview --json --brief",
         )
     return record
 

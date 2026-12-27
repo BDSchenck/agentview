@@ -1,4 +1,4 @@
-"""What ``agentview spawn``, ``send`` and ``close`` did, and ``agentview log``, which shows it.
+"""``agentview log``, and the history it shows: what spawn, land, send and close did.
 
 One JSON line per command, under ``~/.agentview/history/<claude-home digest>.jsonl``: names,
 the repository, branches, ids, times, commit ids and result codes. Never the task, a message or
@@ -36,15 +36,22 @@ LOCK_WAIT = 1.0
 _TIME = "%Y-%m-%dT%H:%M:%S.%fZ"
 _SINCE = re.compile(r"([1-9][0-9]{0,3})([mhdw])")
 _UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+COMMANDS = {  # what each did, and how it says which commit that was about
+    "spawn": ("started", "from"),
+    "land": ("started", "to land"),
+    "send": ("sent a message to", "at"),
+    "close": ("closed", "merged at"),
+}
 _TEXTS = ("code", "name", "repo", "branch", "base", "session_id", "job_id", "commit")
 
 
 @dataclass(frozen=True, slots=True)
 class Event:
-    """One finished ``spawn``, ``send`` or ``close``. ``None`` means not known when it ended."""
+    """One finished ``spawn``, ``land``, ``send`` or ``close``. ``None`` means not known when it
+    ended."""
 
     time: datetime
-    command: str  # "spawn", "send" or "close"
+    command: str  # as in ``COMMANDS``
     result: str  # "done", "refused" or "failed"
     code: str | None  # the error code, unless done
     name: str | None
@@ -53,7 +60,8 @@ class Event:
     base: str | None
     session_id: str | None
     job_id: str | None
-    commit: str | None  # spawn: what the branch started from; close: the merged branch's tip
+    # spawn: what the branch started from; land: what is to land; close: the merged branch's tip
+    commit: str | None
     completed: tuple[str, ...]  # as in the command's own result
 
     def to_json(self) -> dict[str, Any]:
@@ -171,7 +179,7 @@ def _parse(line: bytes) -> Event | None:
         texts = {key: data[key] for key in _TEXTS}
         completed = data["completed"]
         if (
-            data["command"] not in ("spawn", "send", "close")
+            data["command"] not in COMMANDS
             or data["result"] not in ("done", "refused", "failed")
             or not all(value is None or isinstance(value, str) for value in texts.values())
             or not isinstance(completed, list)
@@ -202,19 +210,16 @@ def parse_since(value: str) -> timedelta:
 
 def _describe(event: Event) -> str:
     """One line for a person, in local time."""
-    if event.result == "done":
-        what = {"spawn": "started", "send": "sent a message to"}.get(event.command, "closed")
-    else:
-        what = f"{event.command} {event.result}"
+    did, said = COMMANDS[event.command]
+    what = did if event.result == "done" else f"{event.command} {event.result}"
     parts = [event.name or event.session_id or "(no valid name)"]
     if event.repo:
         parts.append(f"in {event.repo.rstrip('/').rpartition('/')[2] or event.repo}")
     if event.code:
         parts.append(f"({event.code})")
     if event.result == "done" and event.commit:
-        said = "from" if event.command == "spawn" else "merged at"
         parts.append(f"{said} {event.commit[:9]}")
-    if event.result == "done" and event.command == "spawn":
+    if event.result == "done" and event.command in ("spawn", "land"):
         if event.job_id:
             parts.append(f"job {event.job_id}")
         elif event.session_id:  # only Claude Code has jobs
@@ -228,7 +233,8 @@ def _describe(event: Event) -> str:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="agentview log",
-        description="Show what agentview spawn, send and close did on this machine, oldest first.",
+        description="Show what agentview spawn, land, send and close did on this machine, oldest "
+        "first.",
     )
     parser.add_argument(
         "--since", type=parse_since, metavar="TIME", help="only the last 30m, 12h, 2d or 1w"

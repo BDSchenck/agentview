@@ -301,3 +301,16 @@ def rig(git_env: None) -> Iterator[Rig]:
         yield Rig(root)
     finally:
         _remove_tree(root)
+
+
+@pytest.fixture
+def cli_rig(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
+    """The command line wired to the rig's fake claude."""
+    from agentview import commands, lifecycle
+
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(commands, "claude_home", lambda: rig.home)
+    monkeypatch.setattr(commands, "ManagedStore", lambda directory: rig.store)
+    monkeypatch.setattr(lifecycle, "ClaudeClient", lambda executable: rig.claude)
+    monkeypatch.delenv("AGENTVIEW_ASK_PERMISSIONS", raising=False)
+    return rig

@@ -53,7 +53,7 @@ jobs:
           "$BIN/python" -m pip install dist/*.whl
           cd "$RUNNER_TEMP"
           "$BIN/agentview" --version
-          "$BIN/python" -c "from importlib.resources import files; p = files('agentview'); assert p.joinpath('AGENTMANAGER.md').is_file() and p.joinpath('py.typed').is_file()"
+          "$BIN/python" -c "from importlib.resources import files; p = files('agentview'); assert all(p.joinpath(n).is_file() for n in ('AGENTMANAGER.md', 'GITMANAGER.md', 'py.typed'))"
           "$BIN/agentview" --demo --json > demo.json
           "$BIN/python" -c "import json; d = json.load(open('demo.json', encoding='utf-8')); a = d['agents']; assert len(a) == 5 and a[0]['name'] == 'agentmanager'; assert any(x['name'] == 'docs' and x['kind'] == 'bg' and x['status_text'] == 'needs you' for x in a)"
 

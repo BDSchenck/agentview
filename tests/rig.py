@@ -1,4 +1,4 @@
-"""A repository, a Claude home and a fake ``claude``, wired to spawn and close."""
+"""A repository, a Claude home and a fake ``claude``, wired to spawn, land and close."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from agentview import close, lifecycle, spawn
+from agentview import close, land, lifecycle, spawn
 from agentview.claude import ClaudeClient
 from agentview.git_control import GitControl
 from agentview.managed import ManagedStore
@@ -14,6 +14,7 @@ from conftest import commit_file, git, init_repo
 from fakeclaude import FakeClaude
 
 TASK = "Add health responses & tests. Commit the finished work."
+BRIEF = 'Request: "add a health check"\nDone when: GET /health answers 200 — caf\u00e9\n'
 
 
 class Rig:
@@ -47,6 +48,19 @@ class Rig:
             repo=self.repo,
             base=kw.pop("base", "main"),
             task=task,
+            store=self.store,
+            claude=self.claude,
+            git=self.git,
+            home=self.home,
+            **kw,
+        )
+
+    def land(self, selector: str = "api", brief: str = BRIEF, **kw) -> lifecycle.Outcome:
+        return land.land(
+            selector,
+            repo=self.repo,
+            brief=brief,
+            weight=kw.pop("weight", "normal"),
             store=self.store,
             claude=self.claude,
             git=self.git,

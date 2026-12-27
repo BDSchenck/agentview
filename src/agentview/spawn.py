@@ -6,6 +6,7 @@ the OpenAI Codex CLI. Claude Code's permissions are bypassed unless ``--ask-perm
 the worktree is what keeps the agent's changes apart from everyone else's. Codex is confined to the
 worktree by its own sandbox unless ``--no-sandbox`` is given, and cannot ask. If the launch
 definitely failed, the worktree and branch are taken back while they are still untouched.
+``agentview land`` starts its agent through here too.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from agentview.lifecycle import (
 )
 from agentview.managed import (
     CodexProcess,
+    Landing,
     ManagedAgent,
     ManagedStore,
     RecordError,
@@ -60,10 +62,13 @@ def spawn(
     effort: str | None = None,
     codex: CodexClient | None = None,
     sandbox: bool = True,
+    landing: Landing | None = None,
+    brief: str = "",
     sessions: CodexSessions = read_codex,
 ) -> Outcome:
     """``codex`` makes it a Codex agent, confined to its worktree unless ``sandbox`` is False.
-    ``claude`` is needed all the same: it says who else is in a worktree."""
+    ``claude`` is needed all the same: it says who else is in a worktree. ``landing`` makes it a
+    land agent, with ``brief`` saved beside its record."""
     outcome = Outcome("spawn", remaining=list(_STEPS))
     with outcome.catching():
         if codex is not None:
@@ -92,8 +97,10 @@ def spawn(
             # close merges back into this checkout, so it must be on the base already.
             check_main(git, main, base, f"Refusing to spawn {name}")
             process = CodexProcess(sandbox=sandbox) if codex is not None else None
-            record = _new_record(name, repository, base, process)
+            record = _new_record(name, repository, base, process, landing)
             jobs = _check_free(record, store, claude, git)
+            if landing is not None:
+                store.save_brief(record, brief)
             store.save(record)
             outcome.agent = record
             git.create_worktree(main, path=record.worktree, branch=record.branch, base_oid=base_oid)
@@ -181,7 +188,11 @@ def _check_choices(
 
 
 def _new_record(
-    name: str, repository: Repository, base: str, codex: CodexProcess | None
+    name: str,
+    repository: Repository,
+    base: str,
+    codex: CodexProcess | None,
+    landing: Landing | None,
 ) -> ManagedAgent:
     main = repository.main
     return ManagedAgent(
@@ -194,6 +205,7 @@ def _new_record(
         branch=worker_branch(name),
         base=base,
         codex=codex,
+        landing=landing,
     )
 
 

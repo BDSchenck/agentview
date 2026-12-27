@@ -34,6 +34,7 @@ Outcome = Literal[
     "nothing_to_merge",
     "finished",
 ]
+Weight = Literal["tiny", "normal", "risky"]  # what a mistake in a change that is landed would cost
 Attention = Literal[
     "needs_you", "failed", "ready_to_review", "to_check", "working", "to_close", "rest"
 ]  # most urgent first

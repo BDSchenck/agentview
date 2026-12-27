@@ -147,23 +147,32 @@ def wait(
         if record.session_id is None:
             raise refuse("never_started", f"{record.name} was never confirmed to have started.")
         try:
-            standing = (
-                _codex_standing(record, reader)
-                if record.codex is not None
-                else _claude_standing(record, home, claude)
-            )
+            at = standing(record, home=home, claude=claude, reader=reader)
             failures = 0
         except ClaudeError:
             failures += 1
             if failures >= MAX_FAILURES:
                 raise
-            standing = None
-        if standing is not None:
-            return standing[0], f"{record.name} {standing[1]}"
+            at = None
+        if at is not None:
+            return at[0], f"{record.name} {at[1]}"
         left = deadline - monotonic()
         if left <= 0:
             return EXIT_STILL_WORKING, f"{record.name} is still working"
         sleep(min(WAIT_POLL, left))
+
+
+def standing(
+    record: ManagedAgent,
+    *,
+    home: Path,
+    claude: Callable[[], ClaudeClient],
+    reader: CodexReader,
+) -> Standing | None:
+    """Where an agent that was started stands, or ``None`` while it is working."""
+    if record.codex is not None:
+        return _codex_standing(record, reader)
+    return _claude_standing(record, home, claude)
 
 
 def _codex_standing(record: ManagedAgent, reader: CodexReader) -> Standing | None:

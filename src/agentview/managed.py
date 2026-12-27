@@ -1,11 +1,13 @@
-"""Records of the agents ``agentview spawn`` started, so ``close``, ``send`` and ``wait`` know them.
+"""Records of the agents agentview started, so ``close``, ``send``, ``wait`` and ``land`` know them.
 
 One small JSON file per agent, under ``~/.agentview/managed/<claude-home digest>/``. A record
 holds identities and locations only: never the task, a transcript or anything from Claude
 Code's own files. It is evidence of ownership, not authority: close re-derives the expected
 branch and worktree and checks them against Git before touching anything.
 
-A Codex agent's record has one more key, ``codex``; one without it is a Claude Code agent's.
+A Codex agent's record has one more key, ``codex``; one without it is a Claude Code agent's. The
+record of an agent that ``agentview land`` started has the key ``landing`` instead, and beside it is
+the brief it was given, which is deleted with the record.
 """
 
 from __future__ import annotations
@@ -20,9 +22,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
-from agentview.model import MANAGER_NAME, Provider
+from agentview.model import MANAGER_NAME, Provider, Weight
 from agentview.paths import is_file, normalize_path
 from agentview.sources.sessions import JOB_ID, UUID
 
@@ -30,7 +32,9 @@ SCHEMA_VERSION = 1
 MAX_RECORD_BYTES = 16 * 1024
 LOCK_WAIT = 120.0  # how long a command waits for another one to finish
 LOCK_POLL = 0.25
-NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+LAND_PREFIX = "land-"
+# At most 32 characters, or as many after ``land-``, so that every agent's work can be landed.
+NAME = re.compile(rf"(?:{LAND_PREFIX})?[a-z][a-z0-9-]{{0,31}}")
 RESERVED_NAMES = frozenset(
     {MANAGER_NAME, "con", "prn", "aux", "nul"}
     | {f"com{i}" for i in range(1, 10)}
@@ -39,6 +43,8 @@ RESERVED_NAMES = frozenset(
 BRANCH_PREFIX = "agentview/"
 _FIELDS = ("session_id", "job_id", "name", "repo", "common_dir", "worktree", "branch", "base")
 _CODEX_FIELDS = ("sandbox", "pid", "process_start", "run_directory")
+_LANDING_FIELDS = ("builder", "weight")
+_WEIGHTS: dict[str, Weight] = {weight: weight for weight in get_args(Weight)}
 
 
 class RecordError(Exception):
@@ -60,9 +66,17 @@ class CodexProcess:
 
 
 @dataclass(frozen=True, slots=True)
+class Landing:
+    """Whose work a land agent takes to the base branch, and how much a mistake in it costs."""
+
+    builder: str
+    weight: Weight
+
+
+@dataclass(frozen=True, slots=True)
 class ManagedAgent:
-    """An agent started by ``agentview spawn``. The ids are ``None`` until launch is confirmed.
-    A Codex agent has no job id; its session id is Codex's thread id."""
+    """An agent started by ``agentview spawn`` or ``land``. The ids are ``None`` until launch is
+    confirmed. A Codex agent has no job id; its session id is Codex's thread id."""
 
     session_id: str | None
     job_id: str | None
@@ -73,6 +87,7 @@ class ManagedAgent:
     branch: str
     base: str
     codex: CodexProcess | None = None
+    landing: Landing | None = None
 
     @property
     def provider(self) -> Provider:
@@ -81,6 +96,10 @@ class ManagedAgent:
 
 def valid_name(name: str) -> bool:
     return bool(NAME.fullmatch(name)) and name not in RESERVED_NAMES
+
+
+def land_name(builder: str) -> str:
+    return LAND_PREFIX + builder
 
 
 def worker_branch(name: str) -> str:
@@ -113,6 +132,10 @@ class ManagedStore:
     def path_for(self, common_dir: Path, name: str) -> Path:
         return self.directory / f"{name}--{_digest(common_dir, 12)}.json"
 
+    def brief_for(self, common_dir: Path, name: str) -> Path:
+        """Where the brief of the land agent ``name`` is kept."""
+        return self.path_for(common_dir, name).with_suffix(".md")
+
     def read_all(self) -> tuple[ManagedAgent, ...]:
         try:
             files = sorted(p for p in self.directory.glob("*.json") if is_file(p))
@@ -134,13 +157,21 @@ class ManagedStore:
         return matches[0] if matches else None
 
     def save(self, record: ManagedAgent) -> None:
-        """Write atomically: a crash leaves the old record or the new one, never half of one."""
         _check(record)
         target = self.path_for(record.common_dir, record.name)
         payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION, **_plain(record, _FIELDS)}
         if record.codex is not None:
             payload["codex"] = _plain(record.codex, _CODEX_FIELDS)
-        data = (json.dumps(payload, indent=2) + "\n").encode("ascii")
+        if record.landing is not None:
+            payload["landing"] = _plain(record.landing, _LANDING_FIELDS)
+        self._write(target, (json.dumps(payload, indent=2) + "\n").encode("ascii"))
+
+    def save_brief(self, record: ManagedAgent, brief: str) -> None:
+        self._write(self.brief_for(record.common_dir, record.name), brief.encode("utf-8"))
+
+    def _write(self, target: Path, data: bytes) -> None:
+        """Atomically: a crash leaves the old file or the new one, never half of one. Only the
+        user can read it."""
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             handle, temporary = tempfile.mkstemp(prefix=".record-", dir=self.directory)
@@ -154,11 +185,13 @@ class ManagedStore:
                 Path(temporary).unlink(missing_ok=True)
                 raise
         except OSError as exc:
-            raise RecordError(f"could not write the agent record {target}") from exc
+            raise RecordError(f"could not write {target}") from exc
 
     def delete(self, record: ManagedAgent) -> None:
         target = self.path_for(record.common_dir, record.name)
         try:
+            if record.landing is not None:
+                self.brief_for(record.common_dir, record.name).unlink(missing_ok=True)
             target.unlink(missing_ok=True)
         except OSError as exc:
             raise RecordError(f"could not delete the agent record {target}") from exc
@@ -177,7 +210,7 @@ class ManagedStore:
             except FileExistsError:
                 if time.monotonic() >= deadline:
                     raise LockError(
-                        f"another agentview spawn, send or close is running (lock: {path}). If none "
+                        f"another agentview spawn, land, send or close is running (lock: {path}). If none "
                         "is, delete that file and retry."
                     ) from None
                 time.sleep(LOCK_POLL)
@@ -203,7 +236,7 @@ class ManagedStore:
         if (
             not isinstance(data, dict)
             or data.get("schema_version") != SCHEMA_VERSION
-            or set(data) - {"codex"} != {"schema_version", *_FIELDS}
+            or set(data) - {"codex", "landing"} != {"schema_version", *_FIELDS}
         ):
             raise RecordError(f"the agent record {path} is not in a format agentview knows")
         try:
@@ -217,6 +250,7 @@ class ManagedStore:
                 branch=_text(data["branch"]),
                 base=_text(data["base"]),
                 codex=_codex(data["codex"]) if "codex" in data else None,
+                landing=_landing(data["landing"]) if "landing" in data else None,
             )
             _check(record)
         except (TypeError, ValueError) as exc:
@@ -226,7 +260,7 @@ class ManagedStore:
         return record
 
 
-def _plain(part: ManagedAgent | CodexProcess, fields: Sequence[str]) -> dict[str, Any]:
+def _plain(part: ManagedAgent | CodexProcess | Landing, fields: Sequence[str]) -> dict[str, Any]:
     values = {field: getattr(part, field) for field in fields}
     return {k: v.as_posix() if isinstance(v, Path) else v for k, v in values.items()}
 
@@ -251,6 +285,15 @@ def _codex(data: Any) -> CodexProcess:
         process_start=_optional(data["process_start"]),
         run_directory=Path(directory) if directory else None,
     )
+
+
+def _landing(data: Any) -> Landing:
+    if not isinstance(data, dict) or set(data) != set(_LANDING_FIELDS):
+        raise ValueError("unknown landing fields")
+    weight = _WEIGHTS.get(_text(data["weight"]))
+    if weight is None:
+        raise ValueError("unknown weight")
+    return Landing(_text(data["builder"]), weight)
 
 
 def codex_names(store: ManagedStore) -> Mapping[str, str]:
@@ -281,6 +324,9 @@ def _check(record: ManagedAgent) -> None:
         raise ValueError("paths must be absolute")
     if normalize_path(record.worktree) != normalize_path(worker_path(record.repo, record.name)):
         raise ValueError("worktree does not match the name")
+    if record.landing is not None:
+        if record.codex is not None or record.name != land_name(record.landing.builder):
+            raise ValueError("not a land agent's record")
     if record.codex is not None:
         _check_codex(record, record.codex)
         return

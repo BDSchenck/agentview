@@ -1,5 +1,5 @@
-"""Command-line entry point: ``agentview``, ``agentview manager``, ``spawn``, ``send``, ``wait``,
-``close`` and ``log``."""
+"""Command-line entry point: ``agentview``, ``agentview manager``, ``spawn``, ``land``, ``send``,
+``wait``, ``close`` and ``log``."""
 
 from __future__ import annotations
 
@@ -67,8 +67,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Subcommands: 'agentview manager' starts the agentmanager companion session; "
             "'agentview spawn' and 'agentview close' start and close agents in worktrees of "
-            "their own; 'agentview send' gives a Codex agent more work; 'agentview wait' waits for "
-            "an agent; 'agentview log' shows what was done. Add --help to any of them."
+            "their own; 'agentview land' has another agent review finished work and take it through "
+            "a pull request; 'agentview send' gives a Codex agent more work; 'agentview wait' waits "
+            "for an agent; 'agentview log' shows what was done. Add --help to any of them."
         ),
     )
     mode = parser.add_mutually_exclusive_group()
@@ -530,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
         from agentview.manager import main as manager_main
 
         return manager_main(argv[1:])
-    if argv and argv[0] in ("spawn", "send", "close"):
+    if argv and argv[0] in ("spawn", "land", "send", "close"):
         from agentview.commands import main as command_main
 
         return command_main(cast("Command", argv[0]), argv[1:])
