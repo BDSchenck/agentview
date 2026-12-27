@@ -215,7 +215,7 @@ def test_outcomes_follow_the_worktree(world: World) -> None:
     assert world.outcome() == "merged"
     tree = next(w for w in world.snapshot.repos[0].worktrees if w.label == "harbor-api")
     assert (tree.unmerged, tree.merged) == (0, True)
-    assert tree.ahead == 2  # still compared with origin/main
+    assert (tree.ahead, tree.behind) == (0, 1)  # compared with local main, not origin/main
     (world.tree / "more.txt").write_text("x")
     assert world.outcome() == "uncommitted_work"  # merged, but not everything
 

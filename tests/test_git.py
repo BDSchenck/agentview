@@ -132,6 +132,29 @@ def test_origin_head_preferred(repo: Path, tmp_path: Path) -> None:
     assert state.trunk == "origin/develop"
 
 
+def test_linked_worktrees_compare_with_the_main_checkouts_branch(
+    repo: Path, tmp_path: Path
+) -> None:
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    commit_file(repo, "local.txt", "x\n", "not pushed yet")
+    tree = tmp_path / "harbor-api"
+    git(repo, "worktree", "add", "-q", "-b", "agentview/api", str(tree))
+
+    def counts() -> dict[str | None, tuple[int | None, int | None]]:
+        _, (state,), _ = collect(cwds=[repo])
+        assert state.trunk == "origin/main"
+        return {b: (wt.facts.ahead, wt.facts.behind) for b, wt in by_branch(state).items()}
+
+    assert counts() == {"main": (1, 0), "agentview/api": (0, 0)}
+    commit_file(tree, "api.txt", "x\n", "work")
+    git(repo, "switch", "-q", "-c", "release")
+    commit_file(repo, "release.txt", "x\n", "release moves on")
+    assert counts() == {"release": (2, 0), "agentview/api": (1, 1)}
+    git(repo, "checkout", "-q", "--detach")  # no branch to compare with: origin again
+    assert counts()["agentview/api"] == (2, 0)
+
+
 def test_reads_do_not_touch_the_index(repo: Path) -> None:
     (repo / "README.md").write_text("changed\n")
     index = repo / ".git" / "index"

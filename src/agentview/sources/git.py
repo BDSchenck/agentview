@@ -100,7 +100,9 @@ class WorktreeState:
 class RepoState:
     id: str  # normalised common Git directory
     path: Path  # main worktree (or the bare repository itself)
-    trunk: str | None  # short display name, e.g. "main" or "origin/main"
+    # Short display name, e.g. "main" or "origin/main". The main checkout is compared with this,
+    # linked worktrees with the main checkout's branch (or with this when it has none).
+    trunk: str | None
     worktrees: tuple[WorktreeState, ...]
 
 
@@ -109,11 +111,12 @@ class _RepoCache:
     checked_at: float
     path: Path
     trunk_ref: str | None
+    linked_ref: str | None  # what linked worktrees are compared with
     merge_refs: tuple[str, ...]  # everywhere finished work may have been merged into
     entries: tuple[WorktreeEntry, ...]
 
 
-# (worktree id, entry, trunk ref, refs its work may be merged into)
+# (worktree id, entry, ref it is compared with, refs its work may be merged into)
 _Measurable = tuple[str, WorktreeEntry, "str | None", tuple[str, ...]]
 
 
@@ -359,9 +362,13 @@ class GitReader:
         entries = parse_worktree_porcelain(listing)
         if not entries:
             return cached
-        repo = _RepoCache(now, entries[0].path, None, (), entries)
+        repo = _RepoCache(now, entries[0].path, None, None, (), entries)
         repo.trunk_ref = self._trunk(repo.path, entries[0])
         repo.merge_refs = self._merge_refs(repo.path, entries[0], repo.trunk_ref)
+        # Linked worktrees start from and merge into the main checkout's branch. Compared with
+        # origin, a brand-new one would seem to be ahead by whatever is not pushed yet.
+        local = f"refs/heads/{entries[0].branch}"
+        repo.linked_ref = local if local in repo.merge_refs else repo.trunk_ref
         self._cache.repos[common] = repo
         return repo
 
@@ -427,7 +434,7 @@ class GitReader:
         return 0, True if kept else None
 
     def _measure(
-        self, entry: WorktreeEntry, trunk_ref: str | None, merge_refs: Sequence[str] = ()
+        self, entry: WorktreeEntry, compared: str | None, merge_refs: Sequence[str] = ()
     ) -> WorktreeFacts:
         path = entry.path
         output = self.run(
@@ -457,8 +464,8 @@ class GitReader:
             return facts
         last_commit = _from_epoch(self._text(path, "log", "-1", "--format=%ct"))
         ahead = behind = None
-        if trunk_ref:
-            counts = self._text(path, "rev-list", "--left-right", "--count", f"{trunk_ref}...HEAD")
+        if compared:
+            counts = self._text(path, "rev-list", "--left-right", "--count", f"{compared}...HEAD")
             if counts:
                 parts = counts.split()
                 if len(parts) == 2 and all(p.isdigit() for p in parts):
@@ -505,7 +512,8 @@ class GitReader:
                     # The main checkout is where work is merged, not a branch of work itself.
                     refs = repo.merge_refs if index else ()
                     key = normalize_path(entry.path)
-                    measurable.append((key, entry, repo.trunk_ref, refs))
+                    compared = repo.linked_ref if index else repo.trunk_ref
+                    measurable.append((key, entry, compared, refs))
 
         if refresh_all:
             due = measurable
@@ -521,8 +529,8 @@ class GitReader:
                 if now - age_key(item) >= FACTS_TTL or item[0] not in self._cache.facts
             ]
             due = sorted(due, key=age_key)[: self.max_refresh]
-        for key, entry, trunk_ref, refs in due:
-            facts = self._measure(entry, trunk_ref, refs)
+        for key, entry, compared, refs in due:
+            facts = self._measure(entry, compared, refs)
             self._cache.facts[key] = _FactsCache(self._monotonic(), facts)
 
         result: list[RepoState] = []
